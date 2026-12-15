@@ -194,3 +194,64 @@ class TestTripletRestoration(unittest.TestCase):
         result = restore_unmarked_triplets(voice)
 
         self.assertEqual(_rhythms(result, "upper"), ["rest_8"] * 18)
+
+    def test_complete_six_eight_voices_are_not_compressed_to_match_short_melody(self) -> None:
+        """
+        In 6/8 (3/4 whole note), a complete 12x16th accompaniment must not be
+        compressed into 4/8 triplets just because the upper voice ended early.
+        """
+        header_68 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature6/8 . . . . ."""
+        short_upper_bar = "\n".join([
+            "note_4. C5 _ _ _ upper&note_16 C3 _ _ _ lower",
+            *["note_16 G3 _ _ _ lower"] * 11,
+            BARLINE,
+        ])
+        voice = _voice(header_68, *[short_upper_bar] * 4)
+
+        result = restore_unmarked_triplets(voice)
+
+        self.assertEqual(_rhythms(result, "lower"), ["note_16"] * 48)
+
+    def test_complete_voice_on_clean_page_is_not_compressed_below_bar_length(self) -> None:
+        """
+        When clean 2/2 bars establish a 1-whole-note length, a bar whose hands
+        already fill 1 whole note (with a split beat) must not be compressed to 7/8.
+        """
+        clean_22 = """note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower
+note_8 D5 _ _ _ upper&note_8 D3 _ _ _ lower
+note_8 E5 _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower
+note_8 G5 _ _ _ upper&note_8 G3 _ _ _ lower
+note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower
+note_8 E5 _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 D5 _ _ _ upper&note_8 D3 _ _ _ lower
+barline . . . . ."""
+        split_22 = """note_4 C5 _ _ _ upper&note_8 C3 _ _ _ lower
+note_8 D3 _ _ _ lower
+note_8 E5 _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower
+note_8 G5 _ _ _ upper
+note_8 G3 _ _ _ lower
+note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower
+note_8 E5 _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 D5 _ _ _ upper&note_8 D3 _ _ _ lower
+barline . . . . ."""
+        voice = _voice(HEADER, clean_22, clean_22, split_22, split_22, split_22)
+
+        result = restore_unmarked_triplets(voice)
+
+        self.assertTrue(all(r in ("note_4", "note_8") for r in _rhythms(result, "upper")))
+        self.assertTrue(all(r == "note_8" for r in _rhythms(result, "lower")))
+
+    def test_true_unmarked_triplets_with_explicit_meter_still_restore(self) -> None:
+        """Explicit 2/4 meter allows compressing 6/8 upper eighths back to 2/4 triplets."""
+        header_24 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . ."""
+        voice = _voice(header_24, *[THREES_AGAINST_QUARTERS] * 3)
+
+        result = restore_unmarked_triplets(voice)
+
+        self.assertEqual(_rhythms(result, "upper"), ["note_12"] * 18)

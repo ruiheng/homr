@@ -1627,3 +1627,63 @@ barline . . . . .""".splitlines())
             [k.findtext("fifths") for k in xml.iter("key")],
             ["-5", "-5", "-5", "-5", "-3"],
         )
+
+    def test_split_beat_in_full_voices_inserts_no_spurious_forward(self) -> None:
+        """
+        When the transformer splits a synchronized beat into consecutive upper/lower
+        groups while both hands fill the 4/4 measure, neither voice must be pushed
+        forward with a phantom `<forward>` gap.
+        """
+        split_beat = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . .
+note_4 E5 _ _ _ upper&note_8 C3 _ _ _ lower
+note_8 G3 _ _ _ lower
+note_4 G5 _ _ _ upper
+note_8 E3 _ _ _ lower
+note_8 G3 _ _ _ lower
+note_2 C5 _ _ _ upper&note_8 C3 _ _ _ lower
+note_8 G3 _ _ _ lower
+note_8 E3 _ _ _ lower
+note_8 G3 _ _ _ lower
+barline . . . . ."""
+        tokens = read_token_lines(split_beat.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measure = _first_measure(xml)
+        self.assertEqual(list(measure.iter("forward")), [])
+        onsets = _onsets(xml)
+        upper = sorted(onset for staff, _, onset in onsets if staff == "1")
+        lower = sorted(onset for staff, _, onset in onsets if staff == "2")
+        self.assertEqual(upper, [0.0, 1.0, 2.0])
+        self.assertEqual(lower, [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5])
+
+    def test_genuine_mid_bar_second_voice_entry_keeps_forward(self) -> None:
+        """A shorter inner voice entering on beat 3 must still start at beat 3."""
+        mid_bar_entry = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . .
+note_4 C5 _ _ _ upper&note_2 C3 _ _ _ lower
+note_4 D5 _ _ _ upper
+note_4 E5 _ _ _ upper&note_2 G4 _ _ _ upper2&note_2 G2 _ _ _ lower
+note_4 F5 _ _ _ upper
+barline . . . . ."""
+        tokens = read_token_lines(mid_bar_entry.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        by_pitch = {name: onset for _, name, onset in _onsets(xml)}
+        self.assertEqual(by_pitch["G4"], 2.0)
+        self.assertEqual(by_pitch["E5"], 2.0)
+        self.assertEqual(by_pitch["F5"], 3.0)
+
+    def test_overlong_voice_never_overlaps_its_own_notes(self) -> None:
+        """Bounding the global clock jump must still keep each voice strictly monotonic."""
+        overlong = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . .
+note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper
+barline . . . . ."""
+        tokens = read_token_lines(overlong.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        upper = sorted(onset for staff, _, onset in _onsets(xml) if staff == "1")
+        self.assertEqual(upper, [0.0, 1.0, 2.0])

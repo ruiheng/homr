@@ -23,7 +23,11 @@ from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
 
-from homr.transformer.vocabulary import EncodedSymbol, sort_token_chords
+from homr.transformer.vocabulary import (
+    EncodedSymbol,
+    explicit_time_signature_length,
+    sort_token_chords,
+)
 
 # A note or rest of a measure: its voice, its duration and its index in the list of symbols
 Note = tuple[str, Fraction, int]
@@ -68,13 +72,11 @@ def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
         if "barline" in rhythm or "repeat" in rhythm:
             measures.append([])
         elif rhythm.startswith(("note", "rest")) and not rhythm.endswith("m"):
-            measures[-1].append(
-                [
-                    (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
-                    for symbol in chord
-                    if symbol.rhythm.startswith(("note", "rest"))
-                ]
-            )
+            measures[-1].append([
+                (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
+                for symbol in chord
+                if symbol.rhythm.startswith(("note", "rest"))
+            ])
     return measures
 
 
@@ -210,14 +212,90 @@ def _add_following_three(
                 and not indices & next_indices
                 and {symbols[index].position for index in next_indices} == voices
             ):
-                longer[(places + next_places, value)] = (indices | next_indices, off_beat)
+                longer[places + next_places, value] = (indices | next_indices, off_beat)
     return longer
 
 
-def _choose_triplets(measure: Measure, symbols: list[EncodedSymbol]) -> list[frozenset[int]]:
+def _voice_durations(
+    measure: Measure, triplets: frozenset[int] = frozenset()
+) -> dict[str, Fraction]:
+    """Per-voice sum of shortest positive duration per chord."""
+    totals: dict[str, Fraction] = {}
+    for chord in measure:
+        per_voice: dict[str, Fraction] = {}
+        for voice, duration, index in chord:
+            played = duration * 2 / 3 if index in triplets else duration
+            if played <= 0:
+                continue
+            prev = per_voice.get(voice)
+            if prev is None or played < prev:
+                per_voice[voice] = played
+        for voice, played in per_voice.items():
+            totals[voice] = totals.get(voice, Fraction(0)) + played
+    return totals
+
+
+def _expected_measure_lengths(
+    symbols: list[EncodedSymbol], measures: list[Measure]
+) -> list[Fraction | None]:
+    """
+    Expected bar length per measure when reliably known from either an explicit
+    `timeSignatureN/D` or at least two break-free reference measures on the page.
+    """
+    explicit: list[Fraction | None] = []
+    current_explicit: Fraction | None = None
+    for chord in sort_token_chords(symbols):
+        rhythm = chord[0].rhythm
+        if "barline" in rhythm or "repeat" in rhythm:
+            explicit.append(current_explicit)
+        elif rhythm.startswith("timeSignature"):
+            current_explicit = explicit_time_signature_length(rhythm)
+    while len(explicit) < len(measures):
+        explicit.append(current_explicit)
+
+    clean_lengths: list[Fraction] = []
+    for measure in measures:
+        if not measure or _count_breaks(measure)[0] != 0:
+            continue
+        length = max(_voice_durations(measure).values(), default=Fraction(0))
+        if 0 < length <= _MAX_MEASURE_LENGTH:
+            clean_lengths.append(length)
+    clean_median = (
+        sorted(clean_lengths)[len(clean_lengths) // 2] if len(clean_lengths) >= 2 else None
+    )
+
+    return [exp if exp is not None else clean_median for exp in explicit[: len(measures)]]
+
+
+def _respects_expected_length(
+    measure: Measure,
+    current: frozenset[int],
+    candidate: frozenset[int],
+    expected: Fraction | None,
+) -> bool:
+    """Reject triplet restorations that compress an already-at-target voice below expected."""
+    if expected is None:
+        return True
+    affected_voices = {
+        voice for chord in measure for voice, _, index in chord if index in candidate
+    }
+    before = _voice_durations(measure, current)
+    after = _voice_durations(measure, current | candidate)
+    for voice in affected_voices:
+        b = before.get(voice, Fraction(0))
+        a = after.get(voice, Fraction(0))
+        if b == expected or abs(a - expected) > abs(b - expected):
+            return False
+    return True
+
+
+def _choose_triplets(
+    measure: Measure, symbols: list[EncodedSymbol], expected: Fraction | None = None
+) -> list[frozenset[int]]:
     """
     Takes threes as triplets, the most helpful first, as long as each of them
-    leaves fewer places in the measure where a voice does not carry on.
+    leaves fewer places in the measure where a voice does not carry on and does
+    not compress an already-complete voice away from the expected bar length.
     """
     chosen: list[frozenset[int]] = []
     triplets: frozenset[int] = frozenset()
@@ -230,6 +308,7 @@ def _choose_triplets(measure: Measure, symbols: list[EncodedSymbol]) -> list[fro
             (_count_breaks(measure, triplets | indices), off_beat, sorted(indices), indices)
             for indices, off_beat in threes
             if not indices & triplets
+            and _respects_expected_length(measure, triplets, indices, expected)
         ]
         if not trials:
             break
@@ -257,7 +336,11 @@ def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbo
     which were read as plain notes restored.
     """
     measures = _split_into_measures(symbols)
-    chosen = [_choose_triplets(measure, symbols) for measure in measures]
+    expected = _expected_measure_lengths(symbols, measures)
+    chosen = [
+        _choose_triplets(measure, symbols, exp)
+        for measure, exp in zip(measures, expected, strict=True)
+    ]
     shown = _count_by_note_value(symbols, chosen)
     triplets = {
         index

@@ -343,6 +343,20 @@ def has_rhythm_symbol_a_position(rhythm: str) -> bool:
     return rhythm.startswith(("note", "rest", "clef", "dynamic", "octaveShift"))
 
 
+def explicit_time_signature_length(rhythm: str) -> Fraction | None:
+    """Return measure length (in whole notes) for a `timeSignatureN/D` token with numerator."""
+    if not rhythm.startswith("timeSignature"):
+        return None
+    numerator, _, denominator = rhythm.removeprefix("timeSignature").partition("/")
+    if not numerator or not denominator:
+        return None
+    try:
+        value = Fraction(int(numerator), int(denominator))
+    except (ValueError, ZeroDivisionError):
+        return None
+    return value if value > 0 else None
+
+
 class Vocabulary:
     def __init__(self) -> None:
         self.rhythm = build_rhythm()

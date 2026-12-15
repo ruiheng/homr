@@ -73,7 +73,8 @@ class PartBuilder:
         inherited_time: TimeSignature | None,
     ) -> None:
         self.part = part
-        self.groups = group_into_chords(voice)
+        inherited_length = time_signature_length(inherited_time)
+        self.groups = group_into_chords(voice, inherited_length)
         self.division, self.nominators, self.leading_length = division_and_measure_lengths(
             self.groups
         )
@@ -81,7 +82,6 @@ class PartBuilder:
         # Without a printed time signature at its start, a page continues in the previous
         # page's one: the model reads only the beat type, so an estimate from the measure
         # lengths can't tell 2/2 from 4/4, and would bring a time change at every page.
-        inherited_length = time_signature_length(inherited_time)
         if inherited_length is not None and not starts_with_time_signature(self.groups):
             self.nominator = inherited_length
         else:
