@@ -108,3 +108,18 @@ class TestPerPageMode(unittest.TestCase):
                 main()
             self.assertFalse(os.path.exists(os.path.join(tmp, "p01.musicxml")))
             self.assertTrue(os.path.exists(os.path.join(tmp, "p02.musicxml")))
+
+    def test_directory_pdf_forwards_per_page_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = os.path.join(tmp, "score.pdf")
+            with open(pdf_path, "wb") as fh:
+                fh.write(b"%PDF")
+            with (
+                mock.patch("sys.argv", ["homr", "--no-title", "--per-page", tmp]),
+                mock.patch("homr.main.download_weights"),
+                mock.patch("homr.main.render_pdf_to_image", return_value=["p1.png", "p2.png"]),
+                mock.patch("homr.main.run_homr") as run_mock,
+            ):
+                main()
+            run_mock.assert_called_once()
+            self.assertIs(run_mock.call_args.kwargs["merge"], False)

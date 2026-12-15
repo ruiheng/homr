@@ -2,6 +2,7 @@ import argparse
 import glob
 import os
 import sys
+import traceback
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -480,6 +481,7 @@ def run_homr(
             eprint(f"An error occurred while processing {image_file}: {e}")
             if merge:
                 raise
+            traceback.print_exc(file=sys.stderr)
             had_unexpected_error = True
 
     if not xml_paths:
@@ -634,7 +636,12 @@ def main() -> None:
                 try:
                     if image_file.lower().endswith(".pdf"):
                         rendered_images = render_pdf_to_image(image_file)
-                        run_homr(rendered_images, config, xml_generator_args)
+                        run_homr(
+                            rendered_images,
+                            config,
+                            xml_generator_args,
+                            merge=not args.per_page,
+                        )
                     else:
                         process_image(image_file, config, xml_generator_args)
                     eprint("Finished", image_file)

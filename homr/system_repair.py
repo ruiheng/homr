@@ -189,10 +189,7 @@ def _joins_separated_systems(sources: list[MultiStaff], system_index: dict[int, 
     if len(unique_sources) <= 1:
         return False
     ordered = sorted(unique_sources, key=lambda row: system_index[id(row)])
-    return any(
-        upper.separate_after or (upper.certain and lower.certain)
-        for upper, lower in itertools.pairwise(ordered)
-    )
+    return any(upper.separate_after for upper in ordered[:-1])
 
 
 def _repair_score(staffs: list[MultiStaff], layout: tuple[bool, ...]) -> float:

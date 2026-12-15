@@ -360,16 +360,14 @@ def _split_part_systems(part: m.Part) -> list[_SystemSlice]:
 
 
 def _apply_key_correction(sys_slice: _SystemSlice, new_fifths: int) -> None:
-    """Update a system's key and shift diatonic sounding pitches on changed steps."""
+    """Update a system's logical key and shift diatonic pitches on changed steps.
+
+    Actual `<key>` elements in measure items are reconciled in one final pass by
+    `_sync_leading_keys` so deduplicated downstream systems never inherit a mutated key.
+    """
     old_fifths = sys_slice.effective_fifths
     if old_fifths == new_fifths:
         return
-    if sys_slice.leading_key is not None:
-        sys_slice.leading_key.fifths = new_fifths
-    else:
-        lk = m.Key(new_fifths, time=0)
-        sys_slice.measures[0].items.insert(0, lk)
-        sys_slice.leading_key = lk
     sys_slice.effective_fifths = new_fifths
     old_alters = _key_signature_alters(old_fifths)
     new_alters = _key_signature_alters(new_fifths)
@@ -395,28 +393,48 @@ def _apply_key_correction(sys_slice: _SystemSlice, new_fifths: int) -> None:
             break
 
 
+def _sync_leading_keys(part_systems: list[list[_SystemSlice]]) -> None:
+    """Materialize the reconciled key state back into each part's `<key>` stream.
+
+    Guarantees that every system's effective key at measure 0 matches the running XML
+    key signature even when `remove_duplicated_symbols` omitted repeated key tokens.
+    """
+    for systems in part_systems:
+        cur_fifths = 0
+        for sys_slice in systems:
+            if sys_slice.leading_key is not None:
+                sys_slice.leading_key.fifths = sys_slice.effective_fifths
+            elif sys_slice.effective_fifths != cur_fifths:
+                lk = m.Key(sys_slice.effective_fifths, time=0)
+                sys_slice.measures[0].items.insert(0, lk)
+                sys_slice.leading_key = lk
+            cur_fifths = _last_key_in_system(sys_slice.measures, sys_slice.effective_fifths)
+
+
 def _linked_part_components(
     part_systems: list[list[_SystemSlice]],
 ) -> list[list[int]]:
-    """Group parts that share the same effective key signature on at least one pitched system.
+    """Group parts that share the same effective key signature on at least half of shared systems.
 
-    Transposing instruments keep a constant key offset from concert-pitch parts on
-    every system, so they never land in the same component.
+    Transposing instruments keep a non-zero key offset from concert-pitch parts on most
+    systems, so even a single-system key miscount collision will not link them together.
     """
     n_parts = len(part_systems)
     adj: dict[int, set[int]] = {i: set() for i in range(n_parts)}
-    max_sys = max((len(s) for s in part_systems), default=0)
-    for sys_idx in range(max_sys):
-        by_key: dict[int, list[int]] = defaultdict(list)
-        for p_idx, systems in enumerate(part_systems):
-            if sys_idx < len(systems) and systems[sys_idx].has_pitched_notes:
-                by_key[systems[sys_idx].effective_fifths].append(p_idx)
-        for group in by_key.values():
-            if len(group) >= 2:
-                for a in group:
-                    for b in group:
-                        if a != b:
-                            adj[a].add(b)
+    for a in range(n_parts):
+        sys_a = part_systems[a]
+        for b in range(a + 1, n_parts):
+            sys_b = part_systems[b]
+            shared = 0
+            same = 0
+            for sa, sb in zip(sys_a, sys_b, strict=False):
+                if sa.has_pitched_notes and sb.has_pitched_notes:
+                    shared += 1
+                    if sa.effective_fifths == sb.effective_fifths:
+                        same += 1
+            if shared > 0 and same * 2 >= shared:
+                adj[a].add(b)
+                adj[b].add(a)
     visited: set[int] = set()
     components: list[list[int]] = []
     for start in range(n_parts):
@@ -533,7 +551,9 @@ def reconcile_key_signatures(parts: list[m.Part]) -> None:
             next_section = sys_idx + 1 < len(systems) and (
                 sys.ends_with_section_barline or systems[sys_idx + 1].starts_with_repeat
             )
-            if prev_section and next_section:
+            bounded_before = not has_dom_before or prev_section
+            bounded_after = not has_dom_after or next_section
+            if bounded_before and bounded_after:
                 continue
             _apply_key_correction(sys, dom)
 
@@ -554,3 +574,5 @@ def reconcile_key_signatures(parts: list[m.Part]) -> None:
                 and abs(k_rest - k0) <= 2
             ):
                 _apply_key_correction(first_sys, k_rest)
+
+    _sync_leading_keys(part_systems)

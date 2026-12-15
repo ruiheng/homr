@@ -249,7 +249,7 @@ def group_staffs(
         for (i, j), p in zip(pairs, probabilities, strict=True)
         if find(i) != find(j) and p[SEPARATE] >= certain_probability
     }
-    ordered_roots = sorted(systems, key=lambda root: systems[root][0].min_y)
+    ordered_roots = sorted(systems, key=lambda root: min(s.min_y for s in systems[root]))
     result: list[MultiStaff] = []
     for pos, root in enumerate(ordered_roots):
         separate_after = False

@@ -366,6 +366,20 @@ class TestStaffParsing(unittest.TestCase):
 
         self.assertEqual([[False, False, False, False]] * 2, _layouts(result))
 
+    def test_ensure_same_number_of_staffs_joins_multiple_non_separated_certain_pairs(self) -> None:
+        # Three 4-staff systems where two missed their middle connection (separate_after=False)
+        staffs = [
+            MultiStaff([make_staff(0), make_staff(1)], [], certain=True, separate_after=False),
+            MultiStaff([make_staff(2), make_staff(3)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(4), make_staff(5)], [], certain=True, separate_after=False),
+            MultiStaff([make_staff(6), make_staff(7)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(i) for i in range(8, 12)], [], certain=True),
+        ]
+
+        result = _ensure_same_number_of_staffs(staffs)
+
+        self.assertEqual([[False, False, False, False]] * 3, _layouts(result))
+
     def test_ensure_same_number_of_staffs_prefers_certain_layout_on_score_tie(self) -> None:
         # Three 2-staff systems where the last two were merged with low confidence
         staffs = [
