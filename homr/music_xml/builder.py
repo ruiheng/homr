@@ -133,6 +133,7 @@ class PartBuilder:
 
     def close_measure(self) -> None:
         self.mark_whole_measure_rests()
+        self.align_measure_rests_to_siblings()
         self.part.measures.append(self.measure)
         # MusicXML writes a multi-measure rest as that many measures
         number = self.measure.number
@@ -263,6 +264,21 @@ class PartBuilder:
                 rest.is_measure_rest = True
                 rest.start = 0
                 rest.duration = self.divisions(self.nominator)
+
+    def align_measure_rests_to_siblings(self) -> None:
+        """Shorten whole-measure rests in an incomplete bar to match sounding staves."""
+        notes = [n for n in self.measure.notes() if not n.is_grace]
+        measure_rests = [n for n in notes if n.is_measure_rest]
+        if not measure_rests:
+            return
+        sibling_notes = [n for n in notes if not n.is_measure_rest]
+        if not sibling_notes:
+            return
+        sibling_end = max(n.end for n in sibling_notes)
+        full = self.divisions(self.nominator)
+        if 0 < sibling_end < full:
+            for rest in measure_rests:
+                rest.duration = sibling_end
 
     def add_measure_rests(self, measure: m.Measure) -> None:
         for staff in (1, 2) if self.part.has_two_staves else (1,):

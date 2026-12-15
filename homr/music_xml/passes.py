@@ -30,18 +30,33 @@ def _rebalance_measure(measure: m.Measure) -> None:
     for event in events:
         by_staff[event[0].staff].append(event)
     for staff, staff_events in by_staff.items():
+        ordered = sorted(staff_events, key=lambda e: (e[0].start, e[0].end))
+        has_overlap = _has_time_overlap(ordered)
         active: list[tuple[int, int]] = []  # end and voice
-        for event in sorted(staff_events, key=lambda e: (e[0].start, e[0].end)):
+        for event in ordered:
             first = event[0]
             active = [(end, voice) for end, voice in active if end > first.start]
             used = {voice for _, voice in active}
-            # The second voice of the model (e.g. upper2) prefers the second voice
-            voice = 2 if first.is_second_voice else 1
+            # Keep a single monophonic line in voice 1 even when stem flips tag notes as upper2;
+            # honor is_second_voice only when the staff actually has overlapping polyphony.
+            voice = 2 if (has_overlap and first.is_second_voice) else 1
             if voice in used:
                 voice = next(v for v in range(1, len(used) + 2) if v not in used)
             active.append((first.end, voice))
             for note in event:
                 note.voice = get_xml_voice(staff, voice - 1)
+
+
+def _has_time_overlap(ordered: list[list[m.Note]]) -> bool:
+    max_end = -1
+    for event in ordered:
+        first = event[0]
+        if first.end <= first.start:
+            continue
+        if first.start < max_end:
+            return True
+        max_end = max(max_end, first.end)
+    return False
 
 
 def _same_event(a: m.Note, b: m.Note) -> bool:

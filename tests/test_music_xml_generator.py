@@ -1687,3 +1687,57 @@ barline . . . . ."""
         xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
         upper = sorted(onset for staff, _, onset in _onsets(xml) if staff == "1")
         self.assertEqual(upper, [0.0, 1.0, 2.0])
+
+    def test_overlong_other_hand_in_same_chord_does_not_push_full_hand_forward(self) -> None:
+        """
+        When the lower staff has an extra eighth rest before a joint chord while the
+        upper staff fills the 2/4 bar on its own, the upper voice must start at beat 0
+        with no spurious `<forward>` gap.
+        """
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . .
+rest_8 _ _ _ _ lower
+note_8 D5 _ _ _ upper&note_8 G3 _ _ _ lower
+note_8 C5 _ _ _ upper&rest_8 _ _ _ _ lower
+note_8 E5 _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 F5 _ _ _ upper&rest_8 _ _ _ _ lower
+barline . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measure = _first_measure(xml)
+        self.assertEqual(list(measure.iter("forward")), [])
+        upper = sorted(onset for staff, _, onset in _onsets(xml) if staff == "1")
+        self.assertEqual(upper, [0.0, 0.5, 1.0, 1.5])
+
+    def test_non_overlapping_upper2_stays_in_voice_1(self) -> None:
+        """Sequential notes with a stem flip (upper -> upper2) and no overlap stay in voice 1."""
+        score = """clef_G2 _ _ _ _ upper
+keySignature_0 . . . . .
+timeSignature3/4 . . . . .
+note_4 G5 _ _ _ upper
+note_4 E5 _ _ _ upper
+note_4 B4 _ _ _ upper2
+barline . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measure = _first_measure(xml)
+        self.assertEqual([_voice(n) for n in _notes(measure)], ["1", "1", "1"])
+
+    def test_incomplete_measure_rest_matches_sibling_staff_duration(self) -> None:
+        """A whole-measure rest in a 3-beat repeat ending matches the sounding 3-beat bass."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/2 . . . . .
+note_2 C5 _ _ _ upper&note_2 C3 _ _ _ lower
+note_2 D5 _ _ _ upper&note_2 D3 _ _ _ lower
+barline . . . . .
+rest_1 _ _ _ _ upper&note_2. G3 _ _ _ lower
+repeatEnd . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measures = xml.findall("part/measure")
+        divisions = int(measures[0].findtext("attributes/divisions", "1"))
+        upper_rest = next(n for n in _notes(measures[1]) if _staff(n) == "1")
+        self.assertEqual(_duration(upper_rest) / divisions, 3.0)
+        self.assertEqual(list(measures[1].iter("forward")), [])

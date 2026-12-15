@@ -73,8 +73,7 @@ def group_into_chords(
 ) -> list[SymbolChord]:
     """Groups with their start times."""
     groups = split_mixed_chords([SymbolChord(s) for s in sort_token_chords(voice)])
-    _set_start_times(groups, expected_length)
-    return groups
+    return _set_start_times(groups, expected_length)
 
 
 def _pure_position_durations(measure: list[SymbolChord]) -> dict[str, Fraction]:
@@ -161,55 +160,82 @@ def _measure_target_lengths(
     ]
 
 
-def _set_start_times(groups: list[SymbolChord], expected_length: Fraction | None = None) -> None:
+def _set_start_times(
+    groups: list[SymbolChord], expected_length: Fraction | None = None
+) -> list[SymbolChord]:
     """
     Tokens say which notes start together, not when. A group starts when the earliest
     still-sounding note ends (that is how training data is grouped), but not before the
     earlier notes of its own positions (voices) have ended.
 
     When the transformer splits a synchronized beat into consecutive single-position
-    groups, the global clock advances to the end of the first group and would push the
-    second voice forward past its own bar capacity (creating spurious `<forward>` gaps).
-    Bounding the clock jump by each voice's remaining capacity within the measure keeps
-    genuine mid-bar voice entries intact while preventing split-beat drift.
+    groups—or pairs an overlong voice with a bar-filling voice in the same chord—the
+    global clock or overlong voice's end would push a bar-filling voice past its own bar
+    capacity (creating spurious `<forward>` gaps). Bounding each position's start by its
+    remaining capacity within the measure (splitting a group only when positions diverge)
+    keeps genuine mid-bar voice entries intact while preventing cross-voice drift.
     """
     measures = _split_measures(groups)
     targets = _measure_target_lengths(measures, expected_length)
+    result: list[SymbolChord] = []
     for measure, target in zip(measures, targets, strict=True):
-        _set_measure_start_times(measure, target)
+        result.extend(_set_measure_start_times(measure, target))
+    return result
 
 
-def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> None:
+def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> list[SymbolChord]:
     remaining = _pure_position_durations(measure)
     time = Fraction(0)
     all_ends: list[Fraction] = []
     voice_free: dict[str, Fraction] = {}
+    output: list[SymbolChord] = []
     for group in measure:
         if group.is_barline():
             group.start = time
-            return
+            output.append(group)
+            return output
         timed = group.timed() if group.is_notes() else []
         if not timed:
             group.start = time
+            output.append(group)
             continue
         positions = {s.position for s in timed}
         free = max((voice_free.get(pos, Fraction(0)) for pos in positions), default=Fraction(0))
-        start = max(time, free)
-        if target > 0 and start > free:
-            cap = min(target - remaining.get(pos, Fraction(0)) for pos in positions)
-            start = max(free, min(start, cap))
-        group.start = start
+        sync_start = max(time, free)
+        pos_starts: dict[str, Fraction] = {}
+        for pos in positions:
+            pos_free = voice_free.get(pos, Fraction(0))
+            pos_start = sync_start
+            if target > 0 and pos_start > pos_free:
+                cap = target - remaining.get(pos, Fraction(0))
+                pos_start = max(pos_free, min(pos_start, cap))
+            pos_starts[pos] = pos_start
+
+        unique_starts = sorted(set(pos_starts.values()))
+        if len(unique_starts) == 1:
+            group.start = unique_starts[0]
+            output.append(group)
+        else:
+            buckets: dict[Fraction, list[EncodedSymbol]] = defaultdict(list)
+            for symbol in group.symbols:
+                buckets[pos_starts.get(symbol.position, sync_start)].append(symbol)
+            for start_t in sorted(buckets):
+                output.append(SymbolChord(buckets[start_t], start_t))
+
         per_pos_min: dict[str, Fraction] = {}
         # A position can hold notes of different lengths, the shortest one frees it
         for symbol in sorted(timed, key=length, reverse=True):
             dur = length(symbol)
-            voice_free[symbol.position] = start + dur
+            pos_start = pos_starts[symbol.position]
+            voice_free[symbol.position] = pos_start + dur
             per_pos_min[symbol.position] = dur
         for pos, dur in per_pos_min.items():
             remaining[pos] = max(Fraction(0), remaining.get(pos, Fraction(0)) - dur)
-        all_ends.extend(start + length(s) for s in timed)
-        future_ends = [end for end in all_ends if end > start]
-        time = min(future_ends) if future_ends else start
+        all_ends.extend(pos_starts[s.position] + length(s) for s in timed)
+        min_start = unique_starts[0]
+        future_ends = [end for end in all_ends if end > min_start]
+        time = min(future_ends) if future_ends else min_start
+    return output
 
 
 _BEFORE_NOTES_ORDER = ["clef", "keySignature", "timeSignature"]
