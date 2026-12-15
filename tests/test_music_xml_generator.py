@@ -1423,3 +1423,55 @@ note_1 G4 b _ _ upper
 barline . . . . .""".splitlines())
         xml2 = generate_xml(XmlGeneratorArguments(), [section_mod], "")
         self.assertEqual([k.findtext("fifths") for k in xml2.iter("key")], ["-3", "-5", "-5"])
+
+    def test_reconcile_key_signatures_tracks_deduplicated_systems(self) -> None:
+        """Deduplicated systems (None leading_key after remove_duplicated_symbols) still vote."""
+        # Mirrors real 6hee7r1n tokens after remove_duplicated_symbols:
+        # P1 explicit keys [-3, -5, None, -3, -5] => effective [-3, -5, -5, -3, -5]
+        # P2 explicit keys [-5, None, None, None, None(rest)] => effective [-5, -5, -5, -5]
+        p1 = read_token_lines("""clef_G2 . . . . upper
+keySignature_-3 . . . . .
+timeSignature/4 . . . . .
+note_1 D4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+keySignature_-5 . . . . .
+note_1 D4 b _ _ upper
+barline . . . . .
+newline . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .
+newline . . . . .
+keySignature_-3 . . . . .
+note_1 D4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .""".splitlines())
+        p2 = read_token_lines("""clef_F4 . . . . upper
+keySignature_-5 . . . . .
+timeSignature/4 . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+measureRest . . . . upper
+barline . . . . .""".splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [p1, p2], "")
+        part1 = xml.findall("part")[0]
+        self.assertEqual(
+            [k.findtext("fifths") for k in part1.iter("key")], ["-5", "-5", "-5", "-5"]
+        )
+        self.assertEqual(
+            [n.findtext("pitch/alter") for n in part1.findall("measure/note")],
+            ["-1", "-1", "-1", "-1", "-1"],
+        )
