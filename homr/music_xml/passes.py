@@ -183,8 +183,27 @@ def convert_beams(part: m.Part) -> None:
         close(key)
     for group in groups:
         _join_voice(group)
-        _write_beams([event.notes[0] for event in group])
     _resolve_voice_overlaps(part)
+    for group in groups:
+        for run in _split_same_voice_runs(group):
+            _write_beams([event.notes[0] for event in run])
+
+
+def _split_same_voice_runs(group: list[_BeamEvent]) -> list[list[_BeamEvent]]:
+    """Split a beam group into contiguous same-voice runs of length >= 2."""
+    runs: list[list[_BeamEvent]] = []
+    current: list[_BeamEvent] = []
+    for event in group:
+        voice = event.notes[0].voice
+        if current and current[-1].notes[0].voice != voice:
+            if len(current) >= 2:
+                runs.append(current)
+            current = [event]
+        else:
+            current.append(event)
+    if len(current) >= 2:
+        runs.append(current)
+    return runs
 
 
 def _resolve_voice_overlaps(part: m.Part) -> None:
@@ -208,6 +227,7 @@ def _resolve_voice_overlaps(part: m.Part) -> None:
             voice: [(c[0].start, c[0].end) for c in v_chords if c[0].end > c[0].start]
             for voice, v_chords in by_voice.items()
         }
+        spilled_in: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for voice, v_chords in sorted(by_voice.items()):
             ordered = sorted(v_chords, key=lambda c: (c[0].start, c[0].end))
             if not _has_time_overlap(ordered):
@@ -233,7 +253,8 @@ def _resolve_voice_overlaps(part: m.Part) -> None:
                 for note in chord:
                     note.voice = target_voice
                 occupied.setdefault(target_voice, []).append(span)
-            occupied[voice] = kept
+                spilled_in[target_voice].append(span)
+            occupied[voice] = [*spilled_in[voice], *kept]
 
 
 def _overlaps_any(spans: list[tuple[int, int]], span: tuple[int, int]) -> bool:

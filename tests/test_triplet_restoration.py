@@ -1,7 +1,12 @@
 import unittest
+from fractions import Fraction
 
 from homr.transformer.vocabulary import EncodedSymbol
-from homr.triplet_restoration import restore_unmarked_triplets
+from homr.triplet_restoration import (
+    _expected_measure_lengths,
+    _split_into_measures,
+    restore_unmarked_triplets,
+)
 from training.transformer.training_vocabulary import read_token_lines
 
 HEADER = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
@@ -255,3 +260,21 @@ timeSignature2/4 . . . . ."""
         result = restore_unmarked_triplets(voice)
 
         self.assertEqual(_rhythms(result, "upper"), ["note_12"] * 18)
+
+    def test_multi_meter_page_does_not_leak_clean_median_across_segments(self) -> None:
+        """A later `timeSignature/4` segment must not borrow an earlier 3/4 clean median."""
+        clean_34 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+barline . . . . ."""
+        clean_44 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+note_4 F5 _ _ _ upper&note_4 F3 _ _ _ lower
+barline . . . . ."""
+        mid_ts = "timeSignature/4 . . . . ."
+        voice = _voice(HEADER, clean_34, clean_34, mid_ts, clean_44, clean_44)
+        measures = _split_into_measures(voice)
+        expected = _expected_measure_lengths(voice, measures)
+        self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])
+        self.assertEqual(expected[2:4], [Fraction(1, 1), Fraction(1, 1)])

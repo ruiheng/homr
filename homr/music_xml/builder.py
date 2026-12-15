@@ -277,8 +277,8 @@ class PartBuilder:
         full = self.divisions(self.nominator)
         if full <= 0:
             return
-        s2_end = max((n.end for n in notes if n.staff == 2), default=0)
-        s1_notes = [n for n in notes if n.staff == 1]
+        s2_end = max((n.end for n in notes if n.staff == 2 and not n.is_measure_rest), default=0)
+        s1_notes = [n for n in notes if n.staff == 1 and not n.is_measure_rest]
         if s2_end != full or not s1_notes:
             return
         s1_end = max(n.end for n in s1_notes)

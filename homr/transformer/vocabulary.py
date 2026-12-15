@@ -12,6 +12,7 @@ empty = "_"  # used for decorations on note, if there is no decoration
 MULTIREST = "rest_2m"  # all multirests, the digit reader reads the number of measures
 
 VALID_TIME_SIGNATURE_DENOMINATORS = [1, 2, 3, 4, 6, 8, 12, 16, 32, 48]
+_TRIPLET_BASE_DURATIONS = frozenset({2, 4, 8, 16, 32, 64})
 DYNAMICS = [
     "pppp",
     "ppp",
@@ -481,15 +482,14 @@ class EncodedSymbol:
         return no_tuplet.rhythm != self.rhythm
 
     def as_triplet(self) -> "EncodedSymbol":
-        match = re.match(r"(note|rest)_(\d+)(.*)", self.rhythm)
-        if not match or match[3] != "":
+        match = re.match(r"(note|rest)_(\d+)$", self.rhythm)
+        if not match:
             return self
         duration = int(match[2])
-        if duration <= 0 or duration % 3 == 0 or (duration & (duration - 1)) != 0:
+        if duration not in _TRIPLET_BASE_DURATIONS:
             return self
-        triplet_duration = duration * 3 // 2
         result = copy.copy(self)
-        result.rhythm = f"{match[1]}_{triplet_duration}"
+        result.rhythm = f"{match[1]}_{duration * 3 // 2}"
         result._duration = None
         return result
 

@@ -17,7 +17,6 @@ the same plain note value are taken as a triplet if that leaves fewer places in 
 measure where a voice does not carry on.
 """
 
-import copy
 import re
 from collections import Counter
 from collections.abc import Iterator
@@ -55,13 +54,7 @@ _PLAIN = re.compile(r"(note|rest)_(4|8|16|32|64)$")
 
 
 def _as_triplet(symbol: EncodedSymbol) -> EncodedSymbol:
-    match = _PLAIN.match(symbol.rhythm)
-    if match is None:
-        return symbol
-    result = copy.copy(symbol)
-    result.rhythm = f"{match[1]}_{int(match[2]) * 3 // 2}"
-    result._duration = None
-    return result
+    return symbol.as_triplet() if _PLAIN.match(symbol.rhythm) else symbol
 
 
 def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
@@ -240,31 +233,47 @@ def _expected_measure_lengths(
 ) -> list[Fraction | None]:
     """
     Expected bar length per measure when reliably known from either an explicit
-    `timeSignatureN/D` or at least two break-free reference measures on the page.
+    `timeSignatureN/D` or at least two break-free reference measures in the same
+    time-signature segment.
     """
     explicit: list[Fraction | None] = []
+    segment_ids: list[int] = []
     current_explicit: Fraction | None = None
+    current_seg = 0
+    saw_time_sig = False
+    measure_idx = 0
     for chord in sort_token_chords(symbols):
         rhythm = chord[0].rhythm
         if "barline" in rhythm or "repeat" in rhythm:
             explicit.append(current_explicit)
+            segment_ids.append(current_seg)
+            measure_idx += 1
         elif rhythm.startswith("timeSignature"):
+            if saw_time_sig or measure_idx > 0:
+                current_seg += 1
+            saw_time_sig = True
             current_explicit = explicit_time_signature_length(rhythm)
     while len(explicit) < len(measures):
         explicit.append(current_explicit)
+        segment_ids.append(current_seg)
 
-    clean_lengths: list[Fraction] = []
-    for measure in measures:
+    segment_clean: dict[int, list[Fraction]] = {}
+    for measure, seg_id in zip(measures, segment_ids[: len(measures)], strict=True):
         if not measure or _count_breaks(measure)[0] != 0:
             continue
         length = max(_voice_durations(measure).values(), default=Fraction(0))
         if 0 < length <= _MAX_MEASURE_LENGTH:
-            clean_lengths.append(length)
-    clean_median = (
-        sorted(clean_lengths)[len(clean_lengths) // 2] if len(clean_lengths) >= 2 else None
-    )
+            segment_clean.setdefault(seg_id, []).append(length)
 
-    return [exp if exp is not None else clean_median for exp in explicit[: len(measures)]]
+    segment_medians: dict[int, Fraction | None] = {
+        seg_id: sorted(lens)[len(lens) // 2] if len(lens) >= 2 else None
+        for seg_id, lens in segment_clean.items()
+    }
+
+    return [
+        exp if exp is not None else segment_medians.get(seg_id)
+        for exp, seg_id in zip(explicit[: len(measures)], segment_ids[: len(measures)], strict=True)
+    ]
 
 
 def _respects_expected_length(

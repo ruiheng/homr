@@ -2,9 +2,16 @@
 
 import unittest
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 
-from homr.music_xml.passes import convert_ties, rebalance_voices
-from homr.music_xml.tokens import SymbolChord, _split_mixed_chord
+from homr.music_xml import model as m
+from homr.music_xml.passes import convert_beams, convert_ties, rebalance_voices
+from homr.music_xml.tokens import (
+    SymbolChord,
+    _measure_target_lengths,
+    _split_measures,
+    _split_mixed_chord,
+)
 from homr.music_xml_generator import (
     XmlGeneratorArguments,
     generate_xml,
@@ -1817,3 +1824,140 @@ repeatEnd . . . . ."""
             _duration(n) for n in _notes(measures[1]) if _staff(n) == "1" and _voice(n) == "1"
         )
         self.assertEqual(m2_s1_total / divisions, 1.0)
+
+    def test_right_hand_pickup_not_padded_when_lower_staff_is_empty_or_measure_rest(self) -> None:
+        """A measure rest on staff 2 must never trigger upper-staff rest padding on pickups."""
+        # Case 1: empty lower staff in pickup measure (fill_empty_sibling_staff adds measure rest)
+        score_empty_lh = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . .
+note_4 G4 _ _ _ upper
+barline . . . . .
+note_1 C5 _ _ _ upper&note_1 C3 _ _ _ lower
+barline . . . . ."""
+        xml1 = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(score_empty_lh.splitlines())], ""
+        )
+        m1 = xml1.findall("part/measure")[0]
+        div1 = int(m1.findtext("attributes/divisions", "1"))
+        s1_notes = [n for n in _notes(m1) if _staff(n) == "1"]
+        s2_notes = [n for n in _notes(m1) if _staff(n) == "2"]
+        self.assertEqual(sum(_duration(n) for n in s1_notes) / div1, 1.0)
+        self.assertEqual(len(s2_notes), 1)
+        self.assertEqual(_duration(s2_notes[0]) / div1, 1.0)
+
+        # Case 2: explicit whole rest on lower staff in pickup measure
+        score_rest_lh = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . .
+note_4 G4 _ _ _ upper&rest_1 _ _ _ _ lower
+barline . . . . .
+note_1 C5 _ _ _ upper&note_1 C3 _ _ _ lower
+barline . . . . ."""
+        xml2 = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(score_rest_lh.splitlines())], ""
+        )
+        m2 = xml2.findall("part/measure")[0]
+        div2 = int(m2.findtext("attributes/divisions", "1"))
+        s1_notes2 = [n for n in _notes(m2) if _staff(n) == "1"]
+        s2_notes2 = [n for n in _notes(m2) if _staff(n) == "2"]
+        self.assertEqual(sum(_duration(n) for n in s1_notes2) / div2, 1.0)
+        self.assertEqual(len(s2_notes2), 1)
+        self.assertEqual(_duration(s2_notes2[0]) / div2, 1.0)
+
+    def test_voice_overlap_preserves_spilled_spans_and_keeps_beams_balanced(self) -> None:
+        """Cascading voice spills preserve non-overlap and emit no orphan beam tags."""
+        part = m.Part("P1", divisions=4, has_two_staves=False)
+        measure = m.Measure(1)
+        # Voice 1: two overlapping beamed notes at [0, 2); lower pitch C5 spills into voice 2.
+        # Voice 2: two overlapping notes at [2, 4); lower pitch A4 spills into voice 3.
+        # Voice 3: two overlapping notes at [0, 2); lower pitch F4 must NOT collide with C5 in voice 2!
+        n_v1_hi = m.Note(
+            staff=1,
+            voice=1,
+            duration=2,
+            type="eighth",
+            position="upper",
+            start=0,
+            pitch=m.Pitch("E", "5"),
+            beam_state="begin",
+        )
+        n_v1_lo = m.Note(
+            staff=1,
+            voice=1,
+            duration=2,
+            type="eighth",
+            position="upper",
+            start=0,
+            pitch=m.Pitch("C", "5"),
+            beam_state="end",
+        )
+        n_v2_hi = m.Note(
+            staff=1,
+            voice=2,
+            duration=2,
+            type="eighth",
+            position="upper2",
+            start=2,
+            pitch=m.Pitch("B", "4"),
+        )
+        n_v2_lo = m.Note(
+            staff=1,
+            voice=2,
+            duration=2,
+            type="eighth",
+            position="upper2",
+            start=2,
+            pitch=m.Pitch("A", "4"),
+        )
+        n_v3_hi = m.Note(
+            staff=1,
+            voice=3,
+            duration=2,
+            type="eighth",
+            position="upper3",
+            start=0,
+            pitch=m.Pitch("G", "4"),
+        )
+        n_v3_lo = m.Note(
+            staff=1,
+            voice=3,
+            duration=2,
+            type="eighth",
+            position="upper3",
+            start=0,
+            pitch=m.Pitch("F", "4"),
+        )
+        measure.items.extend([n_v1_hi, n_v1_lo, n_v2_hi, n_v2_lo, n_v3_hi, n_v3_lo])
+        part.measures.append(measure)
+
+        convert_beams(part)
+
+        # No two notes in the same voice may overlap in time
+        by_voice: dict[int, list[tuple[int, int]]] = {}
+        for n in measure.notes():
+            by_voice.setdefault(n.voice, []).append((n.start, n.end))
+        for spans in by_voice.values():
+            spans.sort()
+            for a, b in zip(spans, spans[1:], strict=False):
+                self.assertLessEqual(a[1], b[0])
+        # Spilled beam pair (now in different voices) must not leave orphan <beam> tags
+        self.assertEqual(n_v1_hi.beams, [])
+        self.assertEqual(n_v1_lo.beams, [])
+
+    def test_continuation_page_mid_page_numeratorless_time_sig_keeps_inherited_length(self) -> None:
+        """A mid-page `timeSignature/4` on a continuation page must not drop inherited meter."""
+        score = """clef_G2 _ _ _ _ upper
+note_4 C5 _ _ _ upper
+note_4 D5 _ _ _ upper
+note_4 E5 _ _ _ upper
+barline . . . . .
+timeSignature/4 . . . . .
+note_1 F5 _ _ _ upper
+barline . . . . .
+note_1 G5 _ _ _ upper
+barline . . . . ."""
+        groups = [SymbolChord([t]) for t in read_token_lines(score.splitlines())]
+        measures = _split_measures(groups)
+        targets = _measure_target_lengths(measures, inherited_length=Fraction(3, 4))
+        self.assertEqual(targets, [Fraction(3, 4), Fraction(1, 1), Fraction(1, 1)])

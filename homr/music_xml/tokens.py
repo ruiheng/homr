@@ -121,11 +121,14 @@ def _measure_target_lengths(
     segment_lengths: list[list[Fraction]] = [[]]
     current_explicit: Fraction | None = None
     saw_time_sig = False
-    for measure, pure_len in zip(measures, pure_lengths, strict=True):
+    starts_with_time_sig = False
+    for idx, (measure, pure_len) in enumerate(zip(measures, pure_lengths, strict=True)):
         for group in measure:
             if group.rhythm.startswith("timeSignature"):
-                if saw_time_sig:
+                if saw_time_sig or idx > 0:
                     segment_lengths.append([])
+                else:
+                    starts_with_time_sig = True
                 saw_time_sig = True
                 current_explicit = explicit_time_signature_length(group.rhythm)
         explicit.append(current_explicit)
@@ -144,7 +147,7 @@ def _measure_target_lengths(
     for seg_id, lengths in enumerate(segment_lengths):
         if (
             seg_id == 0
-            and not saw_time_sig
+            and not starts_with_time_sig
             and inherited_length is not None
             and inherited_length > 0
         ):

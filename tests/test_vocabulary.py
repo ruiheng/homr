@@ -410,3 +410,20 @@ barline . . . . ."""
         self.assertEqual(
             by_bar[2], ["note_12", "note_12", "note_12", "note_4", "note_8", "note_4", "note_8"]
         )
+
+    def test_as_triplet_bounds_to_supported_durations(self) -> None:
+        self.assertEqual(
+            EncodedSymbol("note_1", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_1"
+        )
+        self.assertEqual(
+            EncodedSymbol("note_128", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_128"
+        )
+        self.assertEqual(
+            EncodedSymbol("note_2", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_3"
+        )
+        self.assertEqual(
+            EncodedSymbol("note_8", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_12"
+        )
+        self.assertEqual(
+            EncodedSymbol("note_64", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_96"
+        )
