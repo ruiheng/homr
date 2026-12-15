@@ -285,17 +285,15 @@ def build_articulation() -> dict[str, int]:
 
     # Combinations found in PDMX and Lieder. Appended last so the indices
     # of the tokens above stay the same.
-    articulation.extend(
-        [
-            "accent_accentStrong_tremolo",
-            "accent_arpeggiate_staccatissimo",
-            "accent_fermata_trill",
-            "fermata_mordent_staccato_trill",
-            "fermata_staccatissimo",
-            "mordent_staccato",
-            "mordent_trill",
-        ]
-    )
+    articulation.extend([
+        "accent_accentStrong_tremolo",
+        "accent_arpeggiate_staccatissimo",
+        "accent_fermata_trill",
+        "fermata_mordent_staccato_trill",
+        "fermata_staccatissimo",
+        "mordent_staccato",
+        "mordent_trill",
+    ])
 
     return build_dict(articulation)
 
@@ -711,42 +709,101 @@ def _flatten_measures(measures: list[list[list[EncodedSymbol]]]) -> list[list[En
     return [chord for measure in measures for chord in measure]
 
 
-def _get_duration_of_measure(measure: list[list[EncodedSymbol]]) -> Fraction:
-    total_duration = Fraction(0)
+def _position_durations(
+    measure: list[list[EncodedSymbol]], *, strip_tuplets: bool = False
+) -> dict[str, Fraction]:
+    """Sum the shortest positive note/rest duration per chord, independently per voice position."""
+    totals: dict[str, Fraction] = {}
     for chord in measure:
-        duration = Fraction(0)
+        per_pos: dict[str, Fraction] = {}
         for symbol in chord:
-            if symbol.rhythm.startswith(("note", "rest")):
-                fraction = symbol.get_duration().fraction
-                if fraction > Fraction(0) and (fraction < duration or duration == Fraction(0)):
-                    duration = fraction
-        total_duration += duration
-    return total_duration
+            if not symbol.rhythm.startswith(("note", "rest")):
+                continue
+            target = symbol.remove_tuplet() if strip_tuplets else symbol
+            fraction = target.get_duration().fraction
+            if fraction <= Fraction(0):
+                continue
+            prev = per_pos.get(symbol.position)
+            if prev is None or fraction < prev:
+                per_pos[symbol.position] = fraction
+        for pos, duration in per_pos.items():
+            totals[pos] = totals.get(pos, Fraction(0)) + duration
+    return totals
+
+
+def _get_duration_of_measure(measure: list[list[EncodedSymbol]]) -> Fraction:
+    totals = _position_durations(measure)
+    return max(totals.values(), default=Fraction(0))
 
 
 def _get_typical_duration_of_measures(measures: list[list[list[EncodedSymbol]]]) -> Fraction:
-    durations = [_get_duration_of_measure(m) for m in measures]
+    durations = [d for d in (_get_duration_of_measure(m) for m in measures) if d > 0]
     if len(durations) == 0:
         return Fraction(0)
     return sorted(durations)[len(durations) // 2]
 
 
-def _remove_tuplets(measure: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
-    return [[symbol.remove_tuplet() for symbol in chord] for chord in measure]
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _positions_with_spurious_tuplets(
+    measure: list[list[EncodedSymbol]], typical: Fraction
+) -> set[str]:
+    """Return voice positions in `measure` whose tuplet durations are spurious."""
+    tuplet_positions = {
+        symbol.position for chord in measure for symbol in chord if symbol.is_tuplet()
+    }
+    if not tuplet_positions:
+        return set()
+    raw_durs = _position_durations(measure, strip_tuplets=False)
+    plain_durs = _position_durations(measure, strip_tuplets=True)
+    bad: set[str] = set()
+    for pos in tuplet_positions:
+        raw = raw_durs.get(pos, Fraction(0))
+        plain = plain_durs.get(pos, Fraction(0))
+        if raw <= 0 or plain == raw:
+            continue
+        # 1. Incomplete/isolated tuplet in this voice (denominator keeps an odd prime factor 3/5/7)
+        #    and stripping tuplets brings it closer to (or not further from) the typical bar length.
+        incomplete_tuplet = not _is_power_of_two(raw.denominator) and abs(plain - typical) <= abs(
+            raw - typical
+        )
+        # 2. Voice is shorter than the typical measure length, and stripping tuplets does not
+        #    overshoot typical (recovers 3x false triplets such as note_6*3 making 5/4 in 6/4).
+        short_voice = raw < typical and plain <= typical
+        if incomplete_tuplet or short_voice:
+            bad.add(pos)
+    return bad
+
+
+def _remove_tuplets(
+    measure: list[list[EncodedSymbol]], positions: set[str] | None = None
+) -> list[list[EncodedSymbol]]:
+    return [
+        [
+            symbol.remove_tuplet() if positions is None or symbol.position in positions else symbol
+            for symbol in chord
+        ]
+        for chord in measure
+    ]
 
 
 def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
     """
     The transformer tends to add too many tuplets, so we remove them
-    based on the length of a measurement.
+    per voice position based on the typical length of a measure.
     """
     measures = _group_into_measures(chords)
-    mean = _get_typical_duration_of_measures(measures)
+    if len(measures) < 2:
+        return _flatten_measures(measures)
+    typical = _get_typical_duration_of_measures(measures)
     result = []
     for i, measure in enumerate(measures):
-        if _get_duration_of_measure(measure) < mean:
+        bad_positions = _positions_with_spurious_tuplets(measure, typical)
+        if bad_positions:
             eprint("Removing tuplets from measure #", i + 1)
-            result.append(_remove_tuplets(measure))
+            result.append(_remove_tuplets(measure, bad_positions))
         else:
             result.append(measure)
     return _flatten_measures(result)

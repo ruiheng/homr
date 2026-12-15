@@ -188,6 +188,122 @@ barline . . . . ."""
 
         self.assertEqual(token_lines_to_str(result), token_lines_to_str(expected))
 
+    def test_remove_spurious_tuplets_in_polyphonic_measure(self) -> None:
+        # Three 6/4 measures:
+        # m1: normal 6/4 baseline
+        # m2: upper has 3 spurious note_6 (5/4 total) interleaved with lower 6x note_4 (6/4)
+        # m3: upper2 has 1 isolated spurious note_6 (17/12 total) while upper & lower are 6/4
+        def sym(rhythm: str, pitch: str, pos: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", pos)
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        ch = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        m1 = [
+            sym("note_2.", "B4", "upper"),
+            ch,
+            sym("note_2.", "G3", "lower"),
+            sym("note_2", "B4", "upper"),
+            ch,
+            sym("note_2.", "E3", "lower"),
+            sym("note_4", "B4", "upper"),
+            bar,
+        ]
+        m2 = [
+            sym("note_4", "E5", "upper"),
+            ch,
+            sym("note_4", "G2", "lower"),
+            sym("note_4", "D5", "upper"),
+            ch,
+            sym("note_4", "B2", "lower"),
+            sym("note_4", "E5", "upper"),
+            ch,
+            sym("note_4", "E3", "lower"),
+            sym("note_6", "B4", "upper"),
+            ch,
+            sym("note_4", "G3", "lower"),
+            sym("note_6", "A4", "upper"),
+            sym("note_4", "B3", "lower"),
+            sym("note_6", "G4", "upper"),
+            ch,
+            sym("note_4", "E3", "lower"),
+            bar,
+        ]
+        m3 = [
+            sym("note_2.", "B4", "upper"),
+            ch,
+            sym("note_4", "B3", "upper2"),
+            ch,
+            sym("note_2.", "G3", "lower"),
+            sym("note_4", "A4", "upper2"),
+            sym("note_6", "G4", "upper2"),
+            sym("note_2", "B4", "upper"),
+            ch,
+            sym("note_4", "F4", "upper2"),
+            ch,
+            sym("note_2.", "E3", "lower"),
+            sym("note_4", "E4", "upper2"),
+            sym("note_4", "B4", "upper"),
+            ch,
+            sym("note_4", "D4", "upper2"),
+            bar,
+        ]
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            ch,
+            EncodedSymbol("clef_F4", "_", "_", "_", "_", "lower"),
+            EncodedSymbol("keySignature_-3", ".", ".", ".", ".", "."),
+        ]
+        result = remove_duplicated_symbols(header + m1 + m2 + m3)
+        self.assertFalse(any(s.is_tuplet() for s in result))
+
+    def test_preserve_real_triplet_voice_while_cleaning_other_voice(self) -> None:
+        # 4/4 measures: lower plays genuine quarter-beat triplets (12x note_12 = 1 whole),
+        # while upper in m2 has an isolated spurious note_6. Only upper should be stripped.
+        def sym(rhythm: str, pitch: str, pos: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", pos)
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        ch = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        m1 = [sym("note_1", "C5", "upper"), ch, sym("note_1", "C3", "lower"), bar]
+        m2 = [
+            sym("note_4", "E5", "upper"),
+            ch,
+            sym("note_12", "C3", "lower"),
+            sym("note_12", "E3", "lower"),
+            sym("note_12", "G3", "lower"),
+            sym("note_6", "F5", "upper"),
+            ch,
+            sym("note_12", "C3", "lower"),
+            sym("note_12", "E3", "lower"),
+            sym("note_12", "G3", "lower"),
+            sym("note_4", "G5", "upper"),
+            ch,
+            sym("note_12", "C3", "lower"),
+            sym("note_12", "E3", "lower"),
+            sym("note_12", "G3", "lower"),
+            sym("note_4", "A5", "upper"),
+            ch,
+            sym("note_12", "C3", "lower"),
+            sym("note_12", "E3", "lower"),
+            sym("note_12", "G3", "lower"),
+            bar,
+        ]
+        m3 = [sym("note_1", "D5", "upper"), ch, sym("note_1", "G2", "lower"), bar]
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            ch,
+            EncodedSymbol("clef_F4", "_", "_", "_", "_", "lower"),
+        ]
+        result = remove_duplicated_symbols(header + m1 + m2 + m3)
+        upper_rhythms = [
+            s.rhythm for s in result if s.position == "upper" and s.rhythm.startswith("note")
+        ]
+        lower_triplets = [s for s in result if s.position == "lower" and s.rhythm == "note_12"]
+        self.assertEqual(
+            upper_rhythms, ["note_1", "note_4", "note_4", "note_4", "note_4", "note_1"]
+        )
+        self.assertEqual(len(lower_triplets), 12)
+
     def test_only_keep_lower_staff_if_there_is_a_clef(self) -> None:
         tokens = [
             EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
