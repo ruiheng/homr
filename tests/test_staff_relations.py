@@ -48,6 +48,14 @@ class TestStaffRelations(unittest.TestCase):
         self.assertEqual(
             [[s.is_grandstaff for s in m.staffs] for m in systems], [[False, True]] * 2
         )
+        self.assertEqual([m.separate_after for m in systems], [True, False])
+
+    def test_group_staffs_marks_uncertain_separation_false(self) -> None:
+        staffs = [make_staff(0, 600, 100 * i) for i in range(4)]
+        pairs = [(i, i + 1) for i in range(3)]
+        probabilities = np.array([same_system, [0.6, 0.35, 0.05], same_system])
+        systems = group_staffs(staffs, pairs, probabilities)
+        self.assertEqual([m.separate_after for m in systems], [False, False])
 
     def test_a_staff_is_in_at_most_one_grand_staff(self) -> None:
         staffs = [make_staff(0, 600, 100 * i) for i in range(3)]

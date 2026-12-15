@@ -307,6 +307,76 @@ class TestStaffParsing(unittest.TestCase):
 
         self.assertIsNone(_assign_parts([two_voices, make_row(3)]))
 
+    def test_assign_parts_disambiguates_hidden_voice_by_clef(self) -> None:
+        systems = [
+            MultiStaff([make_staff(0), make_staff(1)], []),
+            MultiStaff([make_staff(2), make_staff(3)], []),
+            make_row(4),
+        ]
+        raw_results = {
+            (0, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("note_4", "C5")],
+            (0, 1): [EncodedSymbol("clef_F4"), EncodedSymbol("note_4", "C3")],
+            (1, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("note_4", "D5")],
+            (1, 1): [EncodedSymbol("clef_F4"), EncodedSymbol("note_4", "D3")],
+            (2, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("note_4", "E5")],
+        }
+
+        self.assertEqual([(0, 1), (0, 1), (0,)], _assign_parts(systems, raw_results))
+
+        raw_results[2, 0] = [EncodedSymbol("clef_F4"), EncodedSymbol("note_4", "E3")]
+        self.assertEqual([(0, 1), (0, 1), (1,)], _assign_parts(systems, raw_results))
+
+    def test_assign_parts_remains_ambiguous_with_identical_clefs(self) -> None:
+        systems = [
+            MultiStaff([make_staff(0), make_staff(1)], []),
+            MultiStaff([make_staff(2), make_staff(3)], []),
+            make_row(4),
+        ]
+        raw_results = {
+            (0, 0): [EncodedSymbol("clef_G2")],
+            (0, 1): [EncodedSymbol("clef_G2")],
+            (1, 0): [EncodedSymbol("clef_G2")],
+            (1, 1): [EncodedSymbol("clef_G2")],
+            (2, 0): [EncodedSymbol("clef_G2")],
+        }
+
+        self.assertIsNone(_assign_parts(systems, raw_results))
+
+    def test_ensure_same_number_of_staffs_splits_uncertain_merged_systems(self) -> None:
+        # Four 2-staff systems where the last two were merged with low confidence
+        staffs = [
+            MultiStaff([make_staff(0), make_staff(1)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(2), make_staff(3)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(i) for i in range(4, 8)], [], certain=False),
+        ]
+
+        result = _ensure_same_number_of_staffs(staffs)
+
+        self.assertEqual([[False, False]] * 4, _layouts(result))
+
+    def test_ensure_same_number_of_staffs_keeps_certain_four_staff_layout(self) -> None:
+        # Two 4-staff systems where the first missed its middle connection
+        staffs = [
+            MultiStaff([make_staff(0), make_staff(1)], [], certain=True, separate_after=False),
+            MultiStaff([make_staff(2), make_staff(3)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(i) for i in range(4, 8)], [], certain=True),
+        ]
+
+        result = _ensure_same_number_of_staffs(staffs)
+
+        self.assertEqual([[False, False, False, False]] * 2, _layouts(result))
+
+    def test_ensure_same_number_of_staffs_prefers_certain_layout_on_score_tie(self) -> None:
+        # Three 2-staff systems where the last two were merged with low confidence
+        staffs = [
+            MultiStaff([make_staff(0), make_staff(1)], [], certain=True, separate_after=True),
+            MultiStaff([make_staff(i) for i in range(2, 6)], [], certain=False),
+        ]
+
+        result = _ensure_same_number_of_staffs(staffs)
+
+        self.assertEqual([[False, False]] * 3, _layouts(result))
+
     def test_measure_rests_like(self) -> None:
         symbols = [
             EncodedSymbol("clef_G2"),

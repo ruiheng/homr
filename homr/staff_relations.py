@@ -230,22 +230,44 @@ def group_staffs(
     grand_staffs = {pairs[k][0]: pairs[k][1] for k in _select_grand_staffs(pairs, probabilities)}
     lower_staffs = set(grand_staffs.values())
     systems: dict[int, list[Staff]] = {}
+    members: dict[int, set[int]] = {}
     for i, staff in enumerate(staffs):
+        root = find(i)
+        members.setdefault(root, set()).add(i)
         if i in lower_staffs:
             continue
         if i in grand_staffs:
             staff = _merge_grand_staff(staff, staffs[grand_staffs[i]])  # noqa: PLW2901
-        systems.setdefault(find(i), []).append(staff)
+        systems.setdefault(root, []).append(staff)
     uncertain = {
         find(i)
         for (i, j), p in zip(pairs, probabilities, strict=True)
         if find(i) == find(j) and p[SEPARATE] > 1 - certain_probability
     }
-    result = [
-        MultiStaff(system, [], certain=len(system) > 1 and root not in uncertain)
-        for root, system in systems.items()
-    ]
-    return sorted(result, key=lambda system: system.staffs[0].min_y)
+    certain_separations = {
+        (i, j)
+        for (i, j), p in zip(pairs, probabilities, strict=True)
+        if find(i) != find(j) and p[SEPARATE] >= certain_probability
+    }
+    ordered_roots = sorted(systems, key=lambda root: systems[root][0].min_y)
+    result: list[MultiStaff] = []
+    for pos, root in enumerate(ordered_roots):
+        separate_after = False
+        if pos + 1 < len(ordered_roots):
+            next_root = ordered_roots[pos + 1]
+            separate_after = any(
+                (i, j) in certain_separations for i in members[root] for j in members[next_root]
+            )
+        system = systems[root]
+        result.append(
+            MultiStaff(
+                system,
+                [],
+                certain=len(system) > 1 and root not in uncertain,
+                separate_after=separate_after,
+            )
+        )
+    return result
 
 
 _models: dict[str, StaffRelationModel] = {}

@@ -380,12 +380,18 @@ class MultiStaff(DebugDrawable):
     """
 
     def __init__(
-        self, staffs: list[Staff], connections: list[RotatedBoundingBox], certain: bool = False
+        self,
+        staffs: list[Staff],
+        connections: list[RotatedBoundingBox],
+        certain: bool = False,
+        separate_after: bool = False,
     ) -> None:
         self.staffs = sorted(staffs, key=lambda s: s.min_y)
         self.connections = connections
         # The staff relation model is sure that the staffs of this system belong together
         self.certain = certain
+        # The staff relation model is sure that this system is separate from the next one
+        self.separate_after = separate_after
 
     def merge(self, other: "MultiStaff") -> "MultiStaff":
         unique_staffs = []

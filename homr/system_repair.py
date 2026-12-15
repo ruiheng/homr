@@ -183,14 +183,28 @@ def _repair_systems(
     return result
 
 
+def _joins_separated_systems(sources: list[MultiStaff], system_index: dict[int, int]) -> bool:
+    """True if joining neighbor systems crosses a high-confidence separation."""
+    unique_sources = list({id(source): source for source in sources}.values())
+    if len(unique_sources) <= 1:
+        return False
+    ordered = sorted(unique_sources, key=lambda row: system_index[id(row)])
+    return any(
+        upper.separate_after or (upper.certain and lower.certain)
+        for upper, lower in itertools.pairwise(ordered)
+    )
+
+
 def _repair_score(staffs: list[MultiStaff], layout: tuple[bool, ...]) -> float:
     """
     The staves in systems with the layout after the repair. Systems which split a
-    detected system or merge single staffs into a grand staff count half, as they
-    contradict the detection. Joined neighbor systems count fully, as connections are
-    often missed.
+    detected system, merge single staffs into a grand staff, or join neighbor systems
+    across a high-confidence separation count half, as they contradict the detection.
+    Joined neighbor systems without a strong separation count fully, as connections
+    are often missed.
     """
     system_of = {id(staff): row for row in staffs for staff in row.staffs}
+    system_index = {id(row): i for i, row in enumerate(staffs)}
     score = 0.0
     for row in _repair_systems(staffs, layout, strict=True):
         if _layout(row) != layout:
@@ -199,6 +213,8 @@ def _repair_score(staffs: list[MultiStaff], layout: tuple[bool, ...]) -> float:
         contradicts = any(
             source is None or not set(map(id, source.staffs)) <= set(map(id, row.staffs))
             for source in sources
+        ) or _joins_separated_systems(
+            [source for source in sources if source is not None], system_index
         )
         score += (len(row.staffs) + sum(layout)) * (0.5 if contradicts else 1)
     return score
@@ -235,6 +251,7 @@ def _common_layout(staffs: list[MultiStaff]) -> tuple[bool, ...] | None:
     if layout is not None and mixed[layout] > 1:
         return layout
     counts = Counter(_layout(row) for row in staffs)
+    certain_counts = Counter(_layout(row) for row in staffs if row.certain)
     candidates = [
         layout
         for layout in sorted(set(counts) | set(mixed))
@@ -242,7 +259,10 @@ def _common_layout(staffs: list[MultiStaff]) -> tuple[bool, ...] | None:
     ]
     if len(candidates) == 0:
         return None
-    return max(candidates, key=lambda layout: (_repair_score(staffs, layout), counts[layout]))
+    return max(
+        candidates,
+        key=lambda layout: (_repair_score(staffs, layout), certain_counts[layout], counts[layout]),
+    )
 
 
 def _drop_single_staff_at_end(
@@ -337,7 +357,7 @@ def _convert_to_layout(row: MultiStaff, layout: tuple[bool, ...]) -> MultiStaff 
                 return None
             staff = staff.merge(lower)
         staffs.append(staff)
-    return MultiStaff(staffs, row.connections, row.certain)
+    return MultiStaff(staffs, row.connections, row.certain, row.separate_after)
 
 
 def _unify_grand_staffs(staffs: list[MultiStaff]) -> list[MultiStaff]:

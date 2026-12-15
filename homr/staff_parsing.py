@@ -1,5 +1,6 @@
 import itertools
 import math
+from collections import Counter
 
 import cv2
 import numpy as np
@@ -269,10 +270,25 @@ def parse_staff_image(
     return result
 
 
-def _slots_in_layout(row: tuple[bool, ...], layout: tuple[bool, ...]) -> tuple[int, ...] | None:
+def _leading_clef_signature(symbols: list[EncodedSymbol]) -> tuple[str, ...] | None:
+    """The leading clef rhythm tokens of a parsed staff, or None if no clef was found."""
+    clefs = tuple(
+        symbol.rhythm for symbol in _leading_signs(symbols, ("clef",)) if symbol.rhythm != "chord"
+    )
+    return clefs if len(clefs) > 0 else None
+
+
+def _slots_in_layout(
+    row: tuple[bool, ...],
+    layout: tuple[bool, ...],
+    row_clefs: list[tuple[str, ...] | None] | None = None,
+    slot_clefs: list[tuple[str, ...] | None] | None = None,
+) -> tuple[int, ...] | None:
     """
     The staffs of the layout which the staffs of a system are, None if that isn't
-    unique, e.g. a system shows only the piano as the voice is hidden.
+    unique, e.g. a system shows only the piano as the voice is hidden. When multiple
+    slot assignments match by grand-staff structure alone, leading clefs (e.g. treble
+    vs bass) are used to disambiguate them.
     """
     matches = [
         slots
@@ -281,10 +297,26 @@ def _slots_in_layout(row: tuple[bool, ...], layout: tuple[bool, ...]) -> tuple[i
             layout[slot] == is_grandstaff for slot, is_grandstaff in zip(slots, row, strict=True)
         )
     ]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and row_clefs is not None and slot_clefs is not None:
+        clef_matches = [
+            slots
+            for slots in matches
+            if all(
+                row_clef is None or slot_clefs[slot] is None or row_clef == slot_clefs[slot]
+                for slot, row_clef in zip(slots, row_clefs, strict=True)
+            )
+        ]
+        if len(clef_matches) == 1:
+            return clef_matches[0]
+    return None
 
 
-def _assign_parts(staffs: list[MultiStaff]) -> list[tuple[int, ...]] | None:
+def _assign_parts(
+    staffs: list[MultiStaff],
+    raw_results: dict[tuple[int, int], list[EncodedSymbol]] | None = None,
+) -> list[tuple[int, ...]] | None:
     """
     For every system the parts which its staffs belong to, the parts are the staffs
     of the largest system. None if a system doesn't fit into it unambiguously.
@@ -293,9 +325,33 @@ def _assign_parts(staffs: list[MultiStaff]) -> list[tuple[int, ...]] | None:
     largest = max(layouts, key=len)
     if any(len(layout) == len(largest) and layout != largest for layout in layouts):
         return None
+    slot_clefs: list[tuple[str, ...] | None] | None = None
+    if raw_results is not None:
+        slot_clefs = []
+        for slot in range(len(largest)):
+            counts = Counter(
+                clef
+                for staff_index, row in enumerate(staffs)
+                if _layout(row) == largest
+                if (clef := _leading_clef_signature(raw_results.get((staff_index, slot), [])))
+                is not None
+            )
+            if len(counts) == 0:
+                slot_clefs.append(None)
+            else:
+                (most_common_clef, count), *others = counts.most_common(2)
+                slot_clefs.append(None if others and others[0][1] == count else most_common_clef)
     result = []
-    for row in staffs:
-        slots = _slots_in_layout(_layout(row), largest)
+    for staff_index, row in enumerate(staffs):
+        row_clefs = (
+            [
+                _leading_clef_signature(raw_results.get((staff_index, pos), []))
+                for pos in range(len(row.staffs))
+            ]
+            if raw_results is not None
+            else None
+        )
+        slots = _slots_in_layout(_layout(row), largest, row_clefs, slot_clefs)
         if slots is None:
             return None
         result.append(slots)
@@ -366,33 +422,15 @@ def parse_staffs(
     page_to_input_image maps the coordinates of image back to the image the user provided,
     it's used to fill EncodedSymbol.image_coordinates.
     """
-    parts = [tuple(range(len(row.staffs))) for row in staffs]
-    if len({len(staff.staffs) for staff in staffs}) > 1:
-        # The voices are read across systems, a system with fewer staffs hides some
-        assigned = _assign_parts(staffs)
-        if assigned is None:
-            eprint("The layout changes on the page, reading every staff on its own")
-            staffs = [single for staff in staffs for single in staff.break_apart()]
-            parts = [(0,)] * len(staffs)
-        else:
-            eprint("Staffs are hidden in some systems, parts of the systems:", assigned)
-            parts = assigned
-    # For simplicity we call every staff in a multi staff a voice,
-    # even if it's part of a grand staff.
-    number_of_voices = max(len(staff.staffs) for staff in staffs)
-    layout = next(_layout(row) for row in staffs if len(row.staffs) == number_of_voices)
     i = 0
-    results: dict[tuple[int, int], list[EncodedSymbol]] = {}
+    raw_results: dict[tuple[int, int], list[EncodedSymbol]] = {}
     regions = StaffRegions(staffs)
-    for voice in range(number_of_voices):
-        for staff_index, row in enumerate(staffs):
-            if voice not in parts[staff_index]:
-                continue
+    for staff_index, row in enumerate(staffs):
+        for pos, staff in enumerate(row.staffs):
             if selected_staff >= 0 and staff_index != selected_staff:
                 eprint("Ignoring staff due to selected_staff argument", i)
                 i += 1
                 continue
-            staff = row.staffs[parts[staff_index].index(voice)]
             result_staff = parse_staff_image(
                 debug, i, staff, image, regions, config, page_to_input_image
             )
@@ -400,14 +438,44 @@ def parse_staffs(
             if len(result_staff) == 0:
                 eprint("Skipping empty staff", i - 1)
                 continue
-            results[(staff_index, voice)] = result_staff
+            raw_results[staff_index, pos] = result_staff
+
+    parts = [tuple(range(len(row.staffs))) for row in staffs]
+    if len({len(staff.staffs) for staff in staffs}) > 1:
+        # The voices are read across systems, a system with fewer staffs hides some
+        assigned = _assign_parts(staffs, raw_results)
+        if assigned is None:
+            eprint("The layout changes on the page, reading every staff on its own")
+            flat_symbols: list[EncodedSymbol] = []
+            for staff_index, row in enumerate(staffs):
+                for pos in range(len(row.staffs)):
+                    symbols = raw_results.get((staff_index, pos))
+                    if symbols is None:
+                        continue
+                    flat_symbols.extend(symbols)
+                    flat_symbols.append(EncodedSymbol("newline"))
+            return [_clean_up_voice(flat_symbols)]
+        else:
+            eprint("Staffs are hidden in some systems, parts of the systems:", assigned)
+            parts = assigned
+
+    # For simplicity we call every staff in a multi staff a voice,
+    # even if it's part of a grand staff.
+    number_of_voices = max(len(staff.staffs) for staff in staffs)
+    layout = next(_layout(row) for row in staffs if len(row.staffs) == number_of_voices)
+    results: dict[tuple[int, int], list[EncodedSymbol]] = {}
+    for staff_index, slots in enumerate(parts):
+        for pos, voice in enumerate(slots):
+            symbols = raw_results.get((staff_index, pos))
+            if symbols is not None:
+                results[staff_index, voice] = symbols
 
     voices = []
     for voice in range(number_of_voices):
         result_for_voice = []
         for staff_index, slots in enumerate(parts):
             symbols = results.get((staff_index, voice))
-            shown = [results[(staff_index, v)] for v in slots if (staff_index, v) in results]
+            shown = [results[staff_index, v] for v in slots if (staff_index, v) in results]
             if voice not in slots and len(shown) > 0:
                 clefs = next(
                     (
