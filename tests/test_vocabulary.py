@@ -456,3 +456,58 @@ barline . . . . ."""
                 by_bar[-1].append(s.rhythm)
         self.assertEqual(by_bar[0], ["note_6", "note_6", "note_6", "note_4", "note_4"])
         self.assertEqual(by_bar[1], ["note_4", "note_4", "note_4"])
+
+    def test_partial_sextuplet_beam_group_is_completed(self) -> None:
+        def sym(rhythm: str, pitch: str, slur: str = "_") -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", slur, "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        header = [EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper")]
+        # 2/4 baselines
+        m_base = [sym("note_2", "C5"), bar]
+        # Two 6-note 16th-triplet beam groups in 2/4: first note of each group missed its 3:2 tag
+        # (1x note_16 + 5x note_24 per beat -> 25/48 per beat, 25/24 per bar instead of 1/2).
+        g1 = [
+            sym("note_16", "D5", "beamStart"),
+            sym("note_24", "G5", "beamContinue"),
+            sym("note_24", "A5", "beamContinue"),
+            sym("note_24", "G5", "beamContinue"),
+            sym("note_24", "A5", "beamContinue"),
+            sym("note_24", "G5", "beamStop"),
+        ]
+        g2 = [
+            sym("note_16", "D5", "beamStart"),
+            sym("note_24", "F5", "beamContinue"),
+            sym("note_24", "A5", "beamContinue"),
+            sym("note_24", "F5", "beamContinue"),
+            sym("note_24", "A5", "beamContinue"),
+            sym("note_24", "F5", "beamStop"),
+        ]
+        # Another 6-note group missing 3 triplet tags (raw = 9/16, power-of-two denominator > 1/2)
+        g3 = [
+            sym("note_24", "D4", "beamStart"),
+            sym("note_24", "C4", "beamContinue"),
+            sym("note_24", "D4", "beamContinue"),
+            sym("note_16", "C4", "beamContinue"),
+            sym("note_16", "D4", "beamContinue"),
+            sym("note_16", "C4", "beamStop"),
+        ]
+        g4 = [
+            sym("note_24", "D4", "beamStart"),
+            sym("note_24", "C4", "beamContinue"),
+            sym("note_24", "D4", "beamContinue"),
+            sym("note_24", "C4", "beamContinue"),
+            sym("note_24", "D4", "beamContinue"),
+            sym("note_24", "C4", "beamStop"),
+        ]
+        result = remove_duplicated_symbols(
+            header + m_base + g1 + g2 + [bar] + g3 + g4 + [bar] + m_base + m_base
+        )
+        by_bar: list[list[str]] = [[]]
+        for s in result:
+            if s.rhythm == "barline":
+                by_bar.append([])
+            elif s.rhythm.startswith("note"):
+                by_bar[-1].append(s.rhythm)
+        self.assertEqual(by_bar[1], ["note_24"] * 12)
+        self.assertEqual(by_bar[2], ["note_24"] * 12)

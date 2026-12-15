@@ -9,6 +9,7 @@ from homr import constants
 from homr.debug import Debug
 from homr.image_utils import crop_image_and_return_new_top
 from homr.model import MultiStaff, Staff
+from homr.music_xml.tokens import reconcile_time_signature_tokens
 from homr.number_recognition import read_numbers
 from homr.point_mapping import PointMapping, chain, identity, undo_crop, undo_resize
 from homr.simple_logging import eprint
@@ -404,7 +405,9 @@ def _measure_rests_like(
 
 
 def _clean_up_voice(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
-    return restore_unmarked_triplets(remove_duplicated_symbols(symbols))
+    return restore_unmarked_triplets(
+        reconcile_time_signature_tokens(remove_duplicated_symbols(symbols))
+    )
 
 
 def parse_staffs(

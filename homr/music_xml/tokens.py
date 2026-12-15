@@ -4,7 +4,8 @@ start in the measure, and the division and measure lengths found from them.
 """
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from fractions import Fraction
 
 import numpy as np
@@ -106,16 +107,119 @@ def _split_measures(groups: list[SymbolChord]) -> list[list[SymbolChord]]:
     return measures
 
 
+def _consensus_duration(durations: Iterable[Fraction]) -> Fraction:
+    """Representative bar length across voices in a measure.
+
+    Prefers the most frequent positive voice duration, breaking ties toward standard
+    meters (denominator <= 8) and then the longer duration (so a bar-filling melody
+    still wins over a half-bar accompaniment voice, while an overlong single-voice
+    tuplet misread like 17/16 cannot override clean 4/4 voices).
+    """
+    positive = [d for d in durations if d > 0]
+    if not positive:
+        return Fraction(0)
+    counts = Counter(positive)
+    return max(counts, key=lambda d: (counts[d], d.denominator <= 8, d))
+
+
+def _measure_consensus_length(measure: list[SymbolChord]) -> Fraction:
+    return _consensus_duration(_pure_position_durations(measure).values())
+
+
+def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
+    """Downgrade an explicit OCR time signature when the segment's measures contradict it.
+
+    OCR occasionally misreads stylized digits (e.g. reading 3/4 as 5/4) and writes an
+    explicit numerator that forces wrong bar targets and page-to-page inheritance.
+    When at least 3 full measures in a segment exist, >= 75% agree on one standard bar
+    length different from the explicit time signature, and < 15% match the explicit
+    signature, strip the contradictory numerator so the length-based estimator recovers
+    the true meter (while never altering equal-length equivalents such as 3/4 vs 6/8).
+    """
+    if not any(s.rhythm.startswith("timeSignature") for s in symbols):
+        return symbols
+    groups = split_mixed_chords([SymbolChord(s) for s in sort_token_chords(symbols)])
+    measures = _split_measures(groups)
+    # Collect segments keyed by their leading explicit timeSignature symbol(s).
+    segments: list[tuple[list[EncodedSymbol], Fraction, list[Fraction]]] = []
+    cur_ts: list[EncodedSymbol] = []
+    cur_exp: Fraction | None = None
+    cur_lens: list[Fraction] = []
+
+    def flush() -> None:
+        if cur_ts and cur_exp is not None and cur_lens:
+            segments.append((cur_ts, cur_exp, cur_lens))
+
+    for measure in measures:
+        for group in measure:
+            if group.rhythm.startswith("timeSignature"):
+                flush()
+                cur_ts = [s for s in group.symbols if s.rhythm.startswith("timeSignature")]
+                cur_exp = explicit_time_signature_length(group.rhythm)
+                cur_lens = []
+        length_val = _measure_consensus_length(measure)
+        if length_val > 0:
+            cur_lens.append(length_val)
+    flush()
+
+    downgrade: dict[int, str] = {}
+    for ts_syms, exp, lens in segments:
+        sample = lens[1:-1] if len(lens) >= 5 else lens
+        if len(sample) < 3:
+            continue
+        counts = Counter(sample)
+        mode_len, mode_count = counts.most_common(1)[0]
+        if (
+            mode_len == exp
+            or mode_len.denominator > 8
+            or mode_len < Fraction(1, 4)
+            or mode_len > Fraction(3, 2)
+        ):
+            continue
+        if mode_count < 3 or mode_count * 4 < len(sample) * 3:
+            continue
+        exp_count = counts.get(exp, 0)
+        if exp_count * 20 >= len(sample) * 3:  # >= 15%
+            continue
+        for sym in ts_syms:
+            orig_denom = int(sym.rhythm.split("/")[1])
+            if (mode_len * orig_denom).denominator == 1 and not (
+                orig_denom == 8 and mode_len == Fraction(1, 1)
+            ):
+                target_denom = orig_denom
+            else:
+                target_denom = max(4, mode_len.denominator)
+            downgrade[id(sym)] = f"timeSignature/{target_denom}"
+
+    if not downgrade:
+        return symbols
+    result: list[EncodedSymbol] = []
+    for s in symbols:
+        new_rhythm = downgrade.get(id(s))
+        if new_rhythm is None:
+            result.append(s)
+        else:
+            copied = EncodedSymbol(
+                new_rhythm,
+                s.pitch,
+                s.lift,
+                s.articulation,
+                s.slur,
+                s.position,
+                s.image_coordinates,
+            )
+            result.append(copied)
+    return result
+
+
 def _measure_target_lengths(
     measures: list[list[SymbolChord]], inherited_length: Fraction | None
 ) -> list[Fraction]:
     """
     Target measure length per measure from explicit time signatures or the median
-    pure voice length of each time-signature segment.
+    consensus voice length of each time-signature segment.
     """
-    pure_lengths = [
-        max(_pure_position_durations(m).values(), default=Fraction(0)) for m in measures
-    ]
+    pure_lengths = [_measure_consensus_length(m) for m in measures]
     explicit: list[Fraction | None] = []
     segment_ids: list[int] = []
     segment_lengths: list[list[Fraction]] = [[]]
@@ -295,25 +399,32 @@ def division_and_measure_lengths(
     segments: list[list[Fraction]] = [[]]
     leading: list[Fraction] = []
     has_time_signature = False
-    end = Fraction(0)
+    pos_ends: dict[str, Fraction] = {}
     for group in groups:
         if group.rhythm.startswith("timeSignature"):
-            if end > 0:
-                segments[-1].append(end)
-                end = Fraction(0)
+            bar_len = _consensus_duration(pos_ends.values())
+            if bar_len > 0:
+                segments[-1].append(bar_len)
+                pos_ends = {}
             if has_time_signature:
                 segments.append([])
             else:
                 leading = list(segments[0])
             has_time_signature = True
         elif group.is_barline():
-            if end > 0:
-                segments[-1].append(end)
-            end = Fraction(0)
+            bar_len = _consensus_duration(pos_ends.values())
+            if bar_len > 0:
+                segments[-1].append(bar_len)
+            pos_ends = {}
         elif group.is_notes():
-            end = max([end, *(group.start + length(s) for s in group.timed())])
-    if end > 0:
-        segments[-1].append(end)
+            for s in group.timed():
+                end_t = group.start + length(s)
+                prev = pos_ends.get(s.position, Fraction(0))
+                if end_t > prev:
+                    pos_ends[s.position] = end_t
+    bar_len = _consensus_duration(pos_ends.values())
+    if bar_len > 0:
+        segments[-1].append(bar_len)
     all_measures = [d for segment in segments for d in segment]
     if not all_measures:
         return division, [Fraction(1)] * len(segments), Fraction(1)
@@ -343,7 +454,10 @@ def time_signature_of(rhythm: str, measure_length: Fraction) -> tuple[int, int]:
     for candidate in (denominator, 2 * denominator, 4 * denominator):
         beats = measure_length * candidate
         if beats.denominator == 1 and candidate <= 16:  # noqa: PLR2004
-            return max(int(beats), 1), candidate
+            beats_int = max(int(beats), 1)
+            if candidate == 16 and denominator < 16 and beats_int not in (3, 6, 9, 12):
+                continue
+            return beats_int, candidate
     # An unusual length, likely a wrong estimate
     return max(round(measure_length * denominator), 1), denominator
 

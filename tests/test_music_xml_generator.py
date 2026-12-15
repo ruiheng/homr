@@ -1961,3 +1961,111 @@ barline . . . . ."""
         measures = _split_measures(groups)
         targets = _measure_target_lengths(measures, inherited_length=Fraction(3, 4))
         self.assertEqual(targets, [Fraction(3, 4), Fraction(1, 1), Fraction(1, 1)])
+
+    def test_contradictory_ocr_time_signature_falls_back_to_measure_consensus(self) -> None:
+        """An OCR misread like 5/4 when >=75% of bars are clean 3/4 must recover 3/4."""
+        bar = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 G2 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 C3 _ _ _ lower
+barline . . . . ."""
+        score = "\n".join([
+            "clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower",
+            "timeSignature5/4 . . . . .",
+            bar,
+            bar,
+            bar,
+            bar,
+            bar,
+        ])
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        time_el = xml.find("part/measure/attributes/time")
+        self.assertIsNotNone(time_el)
+        assert time_el is not None
+        self.assertEqual((time_el.findtext("beats"), time_el.findtext("beat-type")), ("3", "4"))
+
+    def test_genuine_5_4_and_6_8_time_signatures_are_preserved(self) -> None:
+        """Genuine 5/4 and equal-length 6/8 signatures must never be altered."""
+        bar_5_4 = "\n".join(["note_4 C5 _ _ _ upper"] * 5 + ["barline . . . . ."])
+        score_5_4 = "\n".join(
+            ["clef_G2 _ _ _ _ upper", "timeSignature5/4 . . . . .", *[bar_5_4] * 4]
+        )
+        xml_5_4 = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(score_5_4.splitlines())], ""
+        )
+        t54 = xml_5_4.find("part/measure/attributes/time")
+        assert t54 is not None
+        self.assertEqual((t54.findtext("beats"), t54.findtext("beat-type")), ("5", "4"))
+
+        bar_6_8 = "\n".join(["note_8 C5 _ _ _ upper"] * 6 + ["barline . . . . ."])
+        score_6_8 = "\n".join(
+            ["clef_G2 _ _ _ _ upper", "timeSignature6/8 . . . . .", *[bar_6_8] * 4]
+        )
+        xml_6_8 = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(score_6_8.splitlines())], ""
+        )
+        t68 = xml_6_8.find("part/measure/attributes/time")
+        assert t68 is not None
+        self.assertEqual((t68.findtext("beats"), t68.findtext("beat-type")), ("6", "8"))
+
+    def test_overlong_single_voice_does_not_fabricate_17_16_meter(self) -> None:
+        """One overlong voice (17/16) among clean 4/4 voices must keep 4/4 instead of 17/16."""
+        bar = """note_1 C5 _ _ _ upper&note_1 E4 _ _ _ upper2&note_2. C3 _ _ _ lower&note_1 C2 _ _ _ lower2
+note_4 D3 _ _ _ lower
+note_16 E3 _ _ _ lower
+barline . . . . ."""
+        score = "\n".join([
+            "clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower",
+            "timeSignature/4 . . . . .",
+            bar,
+            bar,
+            bar,
+        ])
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        time_el = xml.find("part/measure/attributes/time")
+        assert time_el is not None
+        self.assertEqual((time_el.findtext("beats"), time_el.findtext("beat-type")), ("4", "4"))
+
+    def test_grand_staff_misread_c_clef_reconciles_to_treble_with_pitch_shift(self) -> None:
+        """A C4 clef misread on a piano grand staff upper stave must reconcile to G2 (+8 diatonic)."""
+        score = """clef_C4 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature/4 . . . . .
+note_4 E4 # _ _ upper&note_1 D3 _ _ _ lower
+note_4 G4 _ _ _ upper
+note_2 C4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+note_1 A5 _ _ _ upper&note_1 D3 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        m1, m2 = xml.findall("part/measure")
+        c1 = next(c for c in m1.findall("attributes/clef") if c.get("number") == "1")
+        self.assertEqual((c1.findtext("sign"), c1.findtext("line")), ("G", "2"))
+        m1_upper = [
+            f"{n.findtext('pitch/step')}{'#' if n.findtext('pitch/alter') == '1' else ''}{n.findtext('pitch/octave')}"
+            for n in m1.findall("note")
+            if n.findtext("staff") == "1"
+        ]
+        # E#4, G4, C4 on C4 clef correspond to F#5, A5, D5 on G2 clef
+        self.assertEqual(m1_upper, ["F#5", "A5", "D5"])
+        m2_upper = [
+            f"{n.findtext('pitch/step')}{n.findtext('pitch/octave')}"
+            for n in m2.findall("note")
+            if n.findtext("staff") == "1"
+        ]
+        self.assertEqual(m2_upper, ["A5"])
+
+    def test_single_staff_c_clef_is_not_altered(self) -> None:
+        """Single-staff viola/cello C3/C4 clefs must remain untouched."""
+        score = """clef_C3 _ _ _ _ upper
+timeSignature/4 . . . . .
+note_1 C4 _ _ _ upper
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        clef = xml.find("part/measure/attributes/clef")
+        assert clef is not None
+        self.assertEqual((clef.findtext("sign"), clef.findtext("line")), ("C", "3"))
+        note = xml.find("part/measure/note")
+        assert note is not None
+        self.assertEqual((note.findtext("pitch/step"), note.findtext("pitch/octave")), ("C", "4"))

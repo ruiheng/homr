@@ -824,9 +824,11 @@ def _fix_incomplete_tuplets_in_measure(
     raw_durs = _position_durations(updated, strip_tuplets=False)
     for pos, raw_init in list(raw_durs.items()):
         raw = raw_init
-        if raw <= 0 or _is_power_of_two(raw.denominator):
+        if raw <= 0:
             continue
         if not any(s.position == pos and s.is_tuplet() for chord in updated for s in chord):
+            continue
+        if _is_power_of_two(raw.denominator) and raw <= typical:
             continue
 
         # Collect timed chord-indices for this position in measure order.
@@ -842,8 +844,9 @@ def _fix_incomplete_tuplets_in_measure(
             if idxs:
                 pos_events.append((ci, idxs))
 
-        # Step 1: Complete 3-note beamed groups of identical plain duration where 1 or 2 notes
-        # are already 3:2 triplets and completing the group brings `raw` strictly closer to typical.
+        # Step 1: Complete 3k-note beamed groups (triplets, sextuplets, etc.) of identical plain
+        # duration where some notes are already 3:2 triplets and completing the group brings `raw`
+        # strictly closer to typical.
         beam_groups: list[list[int]] = []
         cur_beam: list[int] = []
         for ei, (ci, idxs) in enumerate(pos_events):
@@ -868,7 +871,7 @@ def _fix_incomplete_tuplets_in_measure(
             beam_groups.append(cur_beam)
 
         for grp in beam_groups:
-            if len(grp) != 3:
+            if len(grp) < 3 or len(grp) % 3 != 0:
                 continue
             plain_fracs: list[Fraction] = []
             is_trip: list[bool] = []
@@ -900,10 +903,10 @@ def _fix_incomplete_tuplets_in_measure(
             if not valid_grp or len(set(plain_fracs)) != 1:
                 continue
             trip_count = sum(is_trip)
-            if trip_count not in (1, 2):
+            if trip_count == 0 or trip_count == len(grp):
                 continue
             d_plain = plain_fracs[0]
-            delta = -(3 - trip_count) * d_plain * Fraction(1, 3)
+            delta = -(len(grp) - trip_count) * d_plain * Fraction(1, 3)
             if abs((raw + delta) - typical) < abs(raw - typical):
                 for ei, already_trip in zip(grp, is_trip, strict=True):
                     if already_trip:

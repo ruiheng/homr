@@ -12,6 +12,7 @@ from homr.music_xml.tokens import (
     TimeSignature,
     division_and_measure_lengths,
     group_into_chords,
+    reconcile_time_signature_tokens,
     starts_with_time_signature,
     time_signature_length,
     time_signature_of,
@@ -73,6 +74,7 @@ class PartBuilder:
         inherited_time: TimeSignature | None,
     ) -> None:
         self.part = part
+        voice = reconcile_time_signature_tokens(voice)
         inherited_length = time_signature_length(inherited_time)
         self.groups = group_into_chords(voice, inherited_length)
         self.division, self.nominators, self.leading_length = division_and_measure_lengths(

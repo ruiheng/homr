@@ -10,6 +10,7 @@ from homr.music_xml import model as m
 from homr.music_xml.builder import PartBuilder
 from homr.music_xml.passes import (
     PASSES,
+    reconcile_grand_staff_clefs,
     reconcile_key_signatures,
     shorten_measure_rests_in_pickup,
 )
@@ -57,6 +58,7 @@ def generate_xml(
         if inherited_times and index < len(inherited_times):
             inherited = inherited_times[index]
         PartBuilder(staff, part, metronome if index == 0 else None, inherited).build()
+    reconcile_grand_staff_clefs(parts)
     reconcile_key_signatures(parts)
     for part in parts:
         for complete in PASSES:
