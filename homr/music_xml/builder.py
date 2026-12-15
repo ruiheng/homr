@@ -133,6 +133,8 @@ class PartBuilder:
 
     def close_measure(self) -> None:
         self.mark_whole_measure_rests()
+        self.fill_empty_sibling_staff()
+        self.pad_short_staff_to_full_sibling()
         self.align_measure_rests_to_siblings()
         self.part.measures.append(self.measure)
         # MusicXML writes a multi-measure rest as that many measures
@@ -247,10 +249,60 @@ class PartBuilder:
         """A rest which fills the measure, e.g. in a staff which is hidden in a system."""
         return m.Note(
             staff=staff,
-            voice=1,
+            voice=get_xml_voice(staff, 0),
             is_measure_rest=True,
             duration=self.divisions(self.nominator),
         )
+
+    def fill_empty_sibling_staff(self) -> None:
+        """Emit a whole-measure rest on an empty staff in a two-staff measure."""
+        if not self.part.has_two_staves or self.measure.is_rest_filler:
+            return
+        notes = [n for n in self.measure.notes() if not n.is_grace]
+        if not notes:
+            return
+        present = {n.staff for n in notes}
+        if present == {2}:
+            self.measure.items.append(self.measure_rest(1))
+        elif present == {1}:
+            self.measure.items.append(self.measure_rest(2))
+
+    def pad_short_staff_to_full_sibling(self) -> None:
+        """Pad a truncated upper staff with trailing rests when staff 2 fills the exact bar."""
+        if not self.part.has_two_staves or self.measure.is_rest_filler or self.division <= 0:
+            return
+        notes = [n for n in self.measure.notes() if not n.is_grace]
+        if not notes:
+            return
+        full = self.divisions(self.nominator)
+        if full <= 0:
+            return
+        s2_end = max((n.end for n in notes if n.staff == 2), default=0)
+        s1_notes = [n for n in notes if n.staff == 1]
+        if s2_end != full or not s1_notes:
+            return
+        s1_end = max(n.end for n in s1_notes)
+        if s1_end <= 0 or s1_end >= full:
+            return
+        gap = Fraction(full - s1_end, self.division)
+        pieces = _decompose_binary_rest(gap)
+        if pieces is None:
+            return
+        cursor = s1_end
+        for frac, note_type, dots in pieces:
+            dur = max(1, int(frac * self.division))
+            self.measure.items.append(
+                m.Note(
+                    staff=1,
+                    voice=get_xml_voice(1, 0),
+                    duration=dur,
+                    type=note_type,
+                    dots=dots,
+                    position="upper",
+                    start=cursor,
+                )
+            )
+            cursor += dur
 
     def mark_whole_measure_rests(self) -> None:
         """A whole rest alone in its staff fills the measure in any meter, e.g. 9/8."""
@@ -432,6 +484,39 @@ def _add_signs(barline: m.Barline, signs: list[m.Repeat] | list[m.BarStyle]) -> 
             eprint("barline already has a repeat")
             continue
         barline.children.append(m.Repeat(sign.direction) if isinstance(sign, m.Repeat) else sign)
+
+
+_BINARY_REST_PIECES: list[tuple[Fraction, str, int]] = [
+    (Fraction(1, 1), "whole", 0),
+    (Fraction(3, 4), "half", 1),
+    (Fraction(1, 2), "half", 0),
+    (Fraction(3, 8), "quarter", 1),
+    (Fraction(1, 4), "quarter", 0),
+    (Fraction(3, 16), "eighth", 1),
+    (Fraction(1, 8), "eighth", 0),
+    (Fraction(3, 32), "16th", 1),
+    (Fraction(1, 16), "16th", 0),
+    (Fraction(3, 64), "32nd", 1),
+    (Fraction(1, 32), "32nd", 0),
+    (Fraction(1, 64), "64th", 0),
+]
+
+
+def _decompose_binary_rest(
+    gap: Fraction, max_pieces: int = 3
+) -> list[tuple[Fraction, str, int]] | None:
+    """Decompose a positive whole-note gap into at most `max_pieces` standard binary rests."""
+    if gap <= 0:
+        return None
+    out: list[tuple[Fraction, str, int]] = []
+    rem = gap
+    for frac, note_type, dots in _BINARY_REST_PIECES:
+        while rem >= frac:
+            out.append((frac, note_type, dots))
+            rem -= frac
+            if len(out) > max_pieces:
+                return None
+    return out if rem == 0 and out else None
 
 
 def _group_notes(notes: list[EncodedSymbol]) -> dict[Fraction, list[EncodedSymbol]]:

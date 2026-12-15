@@ -184,6 +184,91 @@ def convert_beams(part: m.Part) -> None:
     for group in groups:
         _join_voice(group)
         _write_beams([event.notes[0] for event in group])
+    _resolve_voice_overlaps(part)
+
+
+def _resolve_voice_overlaps(part: m.Part) -> None:
+    """Restore strict non-overlap per (measure, voice) after cross-voice beam joining.
+
+    `_join_voice` merges beamed notes into one voice, which can occasionally collide with
+    another note or rest occupying the same time span in that voice (producing illegal
+    intra-voice `<backup>` jumps). Spill colliding events—preferring to keep pitched notes
+    over rests and higher pitches over lower—into the lowest non-overlapping voice on the
+    event's own staff while leaving clean voices and non-overlapping cross-staff beams untouched.
+    """
+    for measure in part.measures:
+        if measure.is_rest_filler:
+            continue
+        chords = measure.chords()
+        by_voice: dict[int, list[list[m.Note]]] = defaultdict(list)
+        for chord in chords:
+            if not chord[0].is_grace:
+                by_voice[chord[0].voice].append(chord)
+        occupied: dict[int, list[tuple[int, int]]] = {
+            voice: [(c[0].start, c[0].end) for c in v_chords if c[0].end > c[0].start]
+            for voice, v_chords in by_voice.items()
+        }
+        for voice, v_chords in sorted(by_voice.items()):
+            ordered = sorted(v_chords, key=lambda c: (c[0].start, c[0].end))
+            if not _has_time_overlap(ordered):
+                continue
+            prioritized = sorted(
+                v_chords,
+                key=lambda c: (
+                    c[0].start,
+                    1 if c[0].is_rest else 0,
+                    -_chord_top_pitch_key(c),
+                    c[0].end,
+                ),
+            )
+            kept: list[tuple[int, int]] = []
+            for chord in prioritized:
+                first = chord[0]
+                span = (first.start, first.end)
+                if first.end <= first.start or not _overlaps_any(kept, span):
+                    if first.end > first.start:
+                        kept.append(span)
+                    continue
+                target_voice = _find_free_voice(occupied, first.staff, span, exclude=voice)
+                for note in chord:
+                    note.voice = target_voice
+                occupied.setdefault(target_voice, []).append(span)
+            occupied[voice] = kept
+
+
+def _overlaps_any(spans: list[tuple[int, int]], span: tuple[int, int]) -> bool:
+    start, end = span
+    return any(s < end and start < e for s, e in spans)
+
+
+def _find_free_voice(
+    occupied: dict[int, list[tuple[int, int]]],
+    staff: int,
+    span: tuple[int, int],
+    exclude: int,
+) -> int:
+    layer = 0
+    while True:
+        candidate = get_xml_voice(staff, layer)
+        if candidate != exclude and not _overlaps_any(occupied.get(candidate, []), span):
+            return candidate
+        layer += 1
+
+
+def _chord_top_pitch_key(chord: list[m.Note]) -> int:
+    step_order = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    best = -10_000
+    for note in chord:
+        if note.pitch is None:
+            continue
+        try:
+            octave = int(note.pitch.octave)
+        except ValueError:
+            octave = 4
+        alter = int(note.pitch.alter) if isinstance(note.pitch.alter, int) else 0
+        midi = 12 * (octave + 1) + step_order.get(note.pitch.step, 0) + alter
+        best = max(best, midi)
+    return best
 
 
 def _join_voice(group: list[_BeamEvent]) -> None:

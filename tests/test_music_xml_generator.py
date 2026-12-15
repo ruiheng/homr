@@ -1741,3 +1741,79 @@ repeatEnd . . . . ."""
         upper_rest = next(n for n in _notes(measures[1]) if _staff(n) == "1")
         self.assertEqual(_duration(upper_rest) / divisions, 3.0)
         self.assertEqual(list(measures[1].iter("forward")), [])
+
+    def test_beam_join_resolves_same_voice_overlap(self) -> None:
+        """Beamed notes pulled into a voice must never overlap a rest or note in that voice."""
+        score = """clef_G2 _ _ _ _ upper
+keySignature_0 . . . . .
+timeSignature2/4 . . . . .
+note_8 D5 _ _ beamStart upper
+rest_8 _ _ _ _ upper&note_8 E5 _ _ beamStop upper
+note_4 F5 _ _ _ upper
+barline . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measure = _first_measure(xml)
+        # Voice 1 must be strictly monotonic (no intra-voice <backup> jumps)
+        cur = 0
+        seen_v1_end = 0
+        v1_notes = []
+        for child in measure:
+            if child.tag == "backup":
+                cur -= int(child.findtext("duration", "0"))
+            elif child.tag == "forward":
+                cur += int(child.findtext("duration", "0"))
+            elif child.tag == "note" and child.find("chord") is None:
+                dur = int(child.findtext("duration", "0"))
+                if child.findtext("voice") == "1":
+                    self.assertGreaterEqual(cur, seen_v1_end)
+                    seen_v1_end = cur + dur
+                    v1_notes.append(child)
+                cur += dur
+        self.assertEqual(len(v1_notes), 3)
+        self.assertTrue(all(n.find("pitch") is not None for n in v1_notes))
+
+    def test_empty_sibling_staff_in_grand_staff_gets_measure_rest(self) -> None:
+        """A bass-only measure in a piano grand staff emits a whole-measure rest on staff 1."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . .
+note_4 G3 _ _ _ lower
+note_4 D3 _ _ _ lower
+barline . . . . .
+note_2 G4 _ _ _ upper&note_2 G3 _ _ _ lower
+barline . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measures = xml.findall("part/measure")
+        s1_m1 = [n for n in _notes(measures[0]) if _staff(n) == "1"]
+        self.assertEqual(len(s1_m1), 1)
+        rest = s1_m1[0].find("rest")
+        self.assertIsNotNone(rest)
+        assert rest is not None
+        self.assertEqual(rest.attrib.get("measure"), "yes")
+
+    def test_short_upper_staff_padded_only_when_lower_staff_fills_exact_bar(self) -> None:
+        """Pad truncated staff 1 when staff 2 fills exact 4/4, but leave incomplete pickup bars."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . .
+note_2 C5 _ _ _ upper&note_2 C3 _ _ _ lower
+note_8 D5 _ _ _ upper&note_2 G2 _ _ _ lower
+barline . . . . .
+note_4 E5 _ _ _ upper&note_2. C3 _ _ _ lower
+repeatEnd . . . . ."""
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        measures = xml.findall("part/measure")
+        divisions = int(measures[0].findtext("attributes/divisions", "1"))
+        # Measure 1: lower fills exact 4/4 -> upper padded from 2.5 to 4.0 beats
+        m1_s1_total = sum(
+            _duration(n) for n in _notes(measures[0]) if _staff(n) == "1" and _voice(n) == "1"
+        )
+        self.assertEqual(m1_s1_total / divisions, 4.0)
+        # Measure 2: lower is only 3.0 beats (incomplete ending) -> upper stays 1.0 beat
+        m2_s1_total = sum(
+            _duration(n) for n in _notes(measures[1]) if _staff(n) == "1" and _voice(n) == "1"
+        )
+        self.assertEqual(m2_s1_total / divisions, 1.0)

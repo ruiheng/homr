@@ -366,3 +366,47 @@ barline . . . . ."""
             self.assertFalse(rest.is_tuplet())
             self.assertEqual(rest.remove_tuplet().rhythm, f"rest_{count}m")
         self.assertEqual(EncodedSymbol("rest_12").remove_tuplet().rhythm, "rest_8")
+
+    def test_partial_beamed_triplet_completed_and_singleton_stripped(self) -> None:
+        def sym(rhythm: str, pitch: str, slur: str = "_") -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", slur, "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        header = [EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper")]
+        # m1: baseline 4/4
+        m1 = [sym("note_1", "C5"), bar]
+        # m2: 1/4 + partial beamed 3-note triplet (note_8 + note_12 + note_12) + 1/4 + 1/4
+        m2 = [
+            sym("note_4", "G4"),
+            sym("note_8", "F4", "beamStart"),
+            sym("note_12", "E4", "beamContinue"),
+            sym("note_12", "D4", "beamStop"),
+            sym("note_4", "E4"),
+            sym("note_4", "A3"),
+            bar,
+        ]
+        # m3: real 8th triplet + quarter + stray singleton 8th triplet (note_12) + quarter + eighth
+        m3 = [
+            sym("note_12", "G5", "beamStart"),
+            sym("note_12", "F5", "beamContinue"),
+            sym("note_12", "E5", "beamStop"),
+            sym("note_4", "F5"),
+            sym("note_12", "G5"),
+            sym("note_4", "A5"),
+            sym("note_8", "F5"),
+            bar,
+        ]
+        m4 = [sym("note_1", "C5"), bar]
+        result = remove_duplicated_symbols(header + m1 + m2 + m3 + m4)
+        by_bar: list[list[str]] = [[]]
+        for s in result:
+            if s.rhythm == "barline":
+                by_bar.append([])
+            elif s.rhythm.startswith("note"):
+                by_bar[-1].append(s.rhythm)
+        # m2 completed partial triplet to 3x note_12 (exact 4/4)
+        self.assertEqual(by_bar[1], ["note_4", "note_12", "note_12", "note_12", "note_4", "note_4"])
+        # m3 kept the real 3-note triplet and stripped only the stray singleton note_12 -> note_8
+        self.assertEqual(
+            by_bar[2], ["note_12", "note_12", "note_12", "note_4", "note_8", "note_4", "note_8"]
+        )

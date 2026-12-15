@@ -480,6 +480,19 @@ class EncodedSymbol:
         no_tuplet = self.remove_tuplet()
         return no_tuplet.rhythm != self.rhythm
 
+    def as_triplet(self) -> "EncodedSymbol":
+        match = re.match(r"(note|rest)_(\d+)(.*)", self.rhythm)
+        if not match or match[3] != "":
+            return self
+        duration = int(match[2])
+        if duration <= 0 or duration % 3 == 0 or (duration & (duration - 1)) != 0:
+            return self
+        triplet_duration = duration * 3 // 2
+        result = copy.copy(self)
+        result.rhythm = f"{match[1]}_{triplet_duration}"
+        result._duration = None
+        return result
+
     def remove_tuplet(self) -> "EncodedSymbol":
         match = re.match(r"(note|rest)_(\d+)(.*)", self.rhythm)
         # The number of a multirest, e.g. rest_5m, is a count of measures
@@ -803,6 +816,148 @@ def _remove_tuplets(
     ]
 
 
+def _fix_incomplete_tuplets_in_measure(
+    measure: list[list[EncodedSymbol]], typical: Fraction
+) -> list[list[EncodedSymbol]]:
+    """Repair partial beamed triplets and strip leftover incomplete tuplet tails per position."""
+    updated = [list(chord) for chord in measure]
+    raw_durs = _position_durations(updated, strip_tuplets=False)
+    for pos, raw_init in list(raw_durs.items()):
+        raw = raw_init
+        if raw <= 0 or _is_power_of_two(raw.denominator):
+            continue
+        if not any(s.position == pos and s.is_tuplet() for chord in updated for s in chord):
+            continue
+
+        # Collect timed chord-indices for this position in measure order.
+        pos_events: list[tuple[int, list[int]]] = []
+        for ci, chord in enumerate(updated):
+            idxs = [
+                si
+                for si, s in enumerate(chord)
+                if s.position == pos
+                and s.rhythm.startswith(("note", "rest"))
+                and s.get_duration().fraction > 0
+            ]
+            if idxs:
+                pos_events.append((ci, idxs))
+
+        # Step 1: Complete 3-note beamed groups of identical plain duration where 1 or 2 notes
+        # are already 3:2 triplets and completing the group brings `raw` strictly closer to typical.
+        beam_groups: list[list[int]] = []
+        cur_beam: list[int] = []
+        for ei, (ci, idxs) in enumerate(pos_events):
+            beams = [split_slur_and_beam(updated[ci][si].slur)[1] for si in idxs]
+            beam = next((b for b in beams if b != empty), empty)
+            if beam == "beamStart":
+                if cur_beam:
+                    beam_groups.append(cur_beam)
+                cur_beam = [ei]
+            elif beam == "beamContinue":
+                if cur_beam:
+                    cur_beam.append(ei)
+            elif beam == "beamStop":
+                if cur_beam:
+                    cur_beam.append(ei)
+                    beam_groups.append(cur_beam)
+                    cur_beam = []
+            elif cur_beam:
+                beam_groups.append(cur_beam)
+                cur_beam = []
+        if cur_beam:
+            beam_groups.append(cur_beam)
+
+        for grp in beam_groups:
+            if len(grp) != 3:
+                continue
+            plain_fracs: list[Fraction] = []
+            is_trip: list[bool] = []
+            valid_grp = True
+            for ei in grp:
+                ci, idxs = pos_events[ei]
+                syms = [updated[ci][si] for si in idxs]
+                durs = {s.get_duration().fraction for s in syms}
+                if len(durs) != 1:
+                    valid_grp = False
+                    break
+                s0 = syms[0]
+                sd = s0.get_duration()
+                p_frac = s0.remove_tuplet().get_duration().fraction
+                if sd.dots > 0 or not _is_power_of_two(p_frac.denominator):
+                    valid_grp = False
+                    break
+                if s0.is_tuplet():
+                    if (sd.actual_notes, sd.normal_notes) != (3, 2):
+                        valid_grp = False
+                        break
+                    is_trip.append(True)
+                else:
+                    if s0.as_triplet().rhythm == s0.rhythm:
+                        valid_grp = False
+                        break
+                    is_trip.append(False)
+                plain_fracs.append(p_frac)
+            if not valid_grp or len(set(plain_fracs)) != 1:
+                continue
+            trip_count = sum(is_trip)
+            if trip_count not in (1, 2):
+                continue
+            d_plain = plain_fracs[0]
+            delta = -(3 - trip_count) * d_plain * Fraction(1, 3)
+            if abs((raw + delta) - typical) < abs(raw - typical):
+                for ei, already_trip in zip(grp, is_trip, strict=True):
+                    if already_trip:
+                        continue
+                    ci, idxs = pos_events[ei]
+                    for si in idxs:
+                        updated[ci][si] = updated[ci][si].as_triplet()
+                raw += delta
+
+        if _is_power_of_two(raw.denominator):
+            continue
+
+        # Step 2: Strip leftover incomplete 3:2 tuplet tails per consecutive tuplet run.
+        run: list[tuple[int, list[int], Fraction, Fraction]] = []
+
+        def flush_run(cur_run: list[tuple[int, list[int], Fraction, Fraction]]) -> None:
+            nonlocal raw
+            if not cur_run:
+                return
+            pending: list[int] = []
+            acc = Fraction(0)
+            for ri, (_, _, t_frac, _) in enumerate(cur_run):
+                pending.append(ri)
+                acc += t_frac
+                if _is_power_of_two(acc.denominator):
+                    pending = []
+                    acc = Fraction(0)
+            if not pending:
+                return
+            delta = sum(
+                (cur_run[ri][3] - cur_run[ri][2] for ri in pending),
+                Fraction(0),
+            )
+            if len(pending) == 1 or abs((raw + delta) - typical) <= abs(raw - typical):
+                for ri in pending:
+                    ci, idxs, _, _ = cur_run[ri]
+                    for si in idxs:
+                        updated[ci][si] = updated[ci][si].remove_tuplet()
+                raw += delta
+
+        for ci, idxs in pos_events:
+            syms = [updated[ci][si] for si in idxs]
+            if any(s.is_tuplet() for s in syms):
+                t_frac = min(s.get_duration().fraction for s in syms)
+                p_frac = min(s.remove_tuplet().get_duration().fraction for s in syms)
+                run.append((ci, idxs, t_frac, p_frac))
+            else:
+                flush_run(run)
+                run = []
+        flush_run(run)
+
+    return updated
+
+
 def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
     """
     The transformer tends to add too many tuplets, so we remove them
@@ -815,11 +970,11 @@ def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[Enco
     result = []
     for i, measure in enumerate(measures):
         bad_positions = _positions_with_spurious_tuplets(measure, typical)
+        cleaned = _remove_tuplets(measure, bad_positions) if bad_positions else measure
         if bad_positions:
             eprint("Removing tuplets from measure #", i + 1)
-            result.append(_remove_tuplets(measure, bad_positions))
-        else:
-            result.append(measure)
+        cleaned = _fix_incomplete_tuplets_in_measure(cleaned, typical)
+        result.append(cleaned)
     return _flatten_measures(result)
 
 
