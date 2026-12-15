@@ -58,8 +58,8 @@ def generate_xml(
         if inherited_times and index < len(inherited_times):
             inherited = inherited_times[index]
         PartBuilder(staff, part, metronome if index == 0 else None, inherited).build()
-    reconcile_grand_staff_clefs(parts)
     reconcile_key_signatures(parts)
+    reconcile_grand_staff_clefs(parts)
     for part in parts:
         for complete in PASSES:
             complete(part)

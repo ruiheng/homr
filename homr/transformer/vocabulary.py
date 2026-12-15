@@ -920,15 +920,14 @@ def _fix_incomplete_tuplets_in_measure(
             continue
 
         # Step 2: Strip leftover incomplete 3:2 tuplet tails per consecutive tuplet run.
-        run: list[tuple[int, list[int], Fraction, Fraction]] = []
+        run: list[tuple[int, list[int], Fraction]] = []
 
-        def flush_run(cur_run: list[tuple[int, list[int], Fraction, Fraction]]) -> None:
-            nonlocal raw
+        def flush_run(cur_run: list[tuple[int, list[int], Fraction]]) -> None:
             if not cur_run:
                 return
             pending: list[int] = []
             acc = Fraction(0)
-            for ri, (_, _, t_frac, _) in enumerate(cur_run):
+            for ri, (_, _, t_frac) in enumerate(cur_run):
                 pending.append(ri)
                 acc += t_frac
                 if _is_power_of_two(acc.denominator):
@@ -936,22 +935,16 @@ def _fix_incomplete_tuplets_in_measure(
                     acc = Fraction(0)
             if not pending:
                 return
-            delta = sum(
-                (cur_run[ri][3] - cur_run[ri][2] for ri in pending),
-                Fraction(0),
-            )
             for ri in pending:
-                ci, idxs, _, _ = cur_run[ri]
+                ci, idxs, _ = cur_run[ri]
                 for si in idxs:
                     updated[ci][si] = updated[ci][si].remove_tuplet()
-            raw += delta
 
         for ci, idxs in pos_events:
             syms = [updated[ci][si] for si in idxs]
             if any(s.is_tuplet() for s in syms):
                 t_frac = min(s.get_duration().fraction for s in syms)
-                p_frac = min(s.remove_tuplet().get_duration().fraction for s in syms)
-                run.append((ci, idxs, t_frac, p_frac))
+                run.append((ci, idxs, t_frac))
             else:
                 flush_run(run)
                 run = []

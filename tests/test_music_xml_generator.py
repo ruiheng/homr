@@ -5,12 +5,18 @@ import xml.etree.ElementTree as ET
 from fractions import Fraction
 
 from homr.music_xml import model as m
-from homr.music_xml.passes import convert_beams, convert_ties, rebalance_voices
+from homr.music_xml.passes import (
+    convert_beams,
+    convert_ties,
+    rebalance_voices,
+    reconcile_grand_staff_clefs,
+)
 from homr.music_xml.tokens import (
     SymbolChord,
     _measure_target_lengths,
     _split_measures,
     _split_mixed_chord,
+    reconcile_time_signature_tokens,
 )
 from homr.music_xml_generator import (
     XmlGeneratorArguments,
@@ -2069,3 +2075,146 @@ barline . . . . ."""
         note = xml.find("part/measure/note")
         assert note is not None
         self.assertEqual((note.findtext("pitch/step"), note.findtext("pitch/octave")), ("C", "4"))
+
+    def test_grand_staff_misread_c_clef_in_non_c_key_recomputes_diatonic_alters(self) -> None:
+        """Reconciling C4->G2 in D major (2 sharps) must update diatonic alters and keep accidentals."""
+        score = """clef_C4 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_2 . . . . .
+timeSignature/4 . . . . .
+note_8 C4 # _ _ upper&note_1 D3 _ _ _ lower
+note_8 E4 _ _ _ upper
+note_8 F4 # _ _ upper
+note_8 B3 _ _ _ upper
+note_2 G4 # _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+note_1 A5 _ _ _ upper&note_1 D3 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        m1 = xml.findall("part/measure")[0]
+        m1_upper = [
+            (
+                f"{n.findtext('pitch/step')}{'#' if n.findtext('pitch/alter') == '1' else ''}{n.findtext('pitch/octave')}",
+                n.findtext("accidental"),
+            )
+            for n in m1.findall("note")
+            if n.findtext("staff") == "1"
+        ]
+        # Under D major (+2: F#, C#):
+        # C#4 (diatonic) -> D5 (natural, no accidental)
+        # E4  (diatonic) -> F#5 (in key, no accidental)
+        # F#4 (diatonic) -> G5 (natural, no accidental)
+        # B3  (diatonic) -> C#5 (in key, no accidental)
+        # G#4 (chromatic sharp) -> A#5 (keeps sharp + printed accidental)
+        self.assertEqual(
+            m1_upper,
+            [("D5", None), ("F#5", None), ("G5", None), ("C#5", None), ("A#5", "sharp")],
+        )
+
+    def test_key_reconciliation_precedes_grand_staff_clef_reconciliation(self) -> None:
+        """System-0 key flicker + C4 clef misread must fix key first, then shift clef/alters."""
+        score = """clef_C4 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_1 . . . . .
+timeSignature/4 . . . . .
+note_2 C4 _ _ _ upper&note_1 D3 _ _ _ lower
+note_2 B3 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_3 . . . . .
+note_1 A5 _ _ _ upper&note_1 A2 _ _ _ lower
+barline . . . . .
+newline . . . . .
+clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_3 . . . . .
+note_1 A5 _ _ _ upper&note_1 A2 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        m1 = xml.findall("part/measure")[0]
+        self.assertEqual(m1.findtext("attributes/key/fifths"), "3")
+        # System-0 key reconciles 1->3 (A major: F#, C#, G#):
+        # C4 (diatonic natural under key=1) -> C#4 under key=3 -> shifted C4->G2 (+8) -> D5 natural!
+        # B3 (diatonic natural under key=1) -> B3 under key=3 -> shifted C4->G2 (+8) -> C#5 in key!
+        m1_upper = [
+            (
+                f"{n.findtext('pitch/step')}{'#' if n.findtext('pitch/alter') == '1' else ''}{n.findtext('pitch/octave')}",
+                n.findtext("accidental"),
+            )
+            for n in m1.findall("note")
+            if n.findtext("staff") == "1"
+        ]
+        self.assertEqual(m1_upper, [("D5", None), ("C#5", None)])
+
+    def test_grand_staff_c_clef_uses_staff_mode_target_and_octave_change(self) -> None:
+        """Staff 2 predominantly in G2 reconciles C4->G2 and accounts for clef octave_change."""
+        score = """clef_G2 _ _ _ _ upper&clef_G2 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature/4 . . . . .
+note_1 C5 _ _ _ upper&note_1 E4 _ _ _ lower
+barline . . . . .
+newline . . . . .
+clef_G2 _ _ _ _ upper&clef_C4 _ _ _ _ lower
+note_1 C5 _ _ _ upper&note_1 C4 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        m2 = xml.findall("part/measure")[1]
+        c2 = next(c for c in m2.findall("attributes/clef") if c.get("number") == "2")
+        self.assertEqual((c2.findtext("sign"), c2.findtext("line")), ("G", "2"))
+        s2_notes = [n for n in m2.findall("note") if n.findtext("staff") == "2"]
+        self.assertEqual(
+            [(n.findtext("pitch/step"), n.findtext("pitch/octave")) for n in s2_notes],
+            [("D", "5")],
+        )
+
+        # Verify octave_change on a misread C clef is compensated in delta before zeroing it
+        part = m.Part("P1", has_two_staves=True)
+        m_a = m.Measure(1)
+        m_a.items.extend([
+            m.Clef(1, "C", "4", octave_change=-1, time=0),
+            m.Clef(2, "F", "4", octave_change=0, time=0),
+            # Under C4_8vb, written line-4 C4 sounds as C3; reconciling to G2 (0) yields D5 (+15 diatonic)
+            m.Note(1, 1, duration=4, start=0, pitch=m.Pitch("C", "3")),
+        ])
+        part.measures.append(m_a)
+        reconcile_grand_staff_clefs([part])
+        note_a = m_a.notes()[0]
+        assert note_a.pitch is not None
+        self.assertEqual((note_a.pitch.step, note_a.pitch.octave), ("D", "5"))
+        self.assertEqual(m_a.items[0].octave_change, 0)  # type: ignore[union-attr]
+
+    def test_reconcile_time_signature_handles_duplicate_measure_groups_and_non_slash_tokens(
+        self,
+    ) -> None:
+        """Same-measure duplicate 5/4 groups and non-slash tokens must not leak or crash."""
+        bar = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 G2 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 C3 _ _ _ lower
+barline . . . . ."""
+        score = "\n".join([
+            "clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower",
+            "timeSignature5/4 . . . . upper",
+            "timeSignature5/4 . . . . lower",
+            bar,
+            bar,
+            bar,
+            bar,
+            bar,
+        ])
+        tokens = read_token_lines(score.splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
+        times = xml.findall("part/measure/attributes/time")
+        self.assertEqual(len(times), 2)
+        for t in times:
+            self.assertEqual((t.findtext("beats"), t.findtext("beat-type")), ("3", "4"))
+
+        # Mixing a non-slash timeSignature token into a chord with timeSignature5/4 must not crash
+        mixed = [
+            EncodedSymbol("timeSignature5/4", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("timeSignatureC", position="lower"),
+            *read_token_lines("\n".join([bar] * 4).splitlines()),
+        ]
+        reconciled = reconcile_time_signature_tokens(mixed)
+        ts_rhythms = [s.rhythm for s in reconciled if s.rhythm.startswith("timeSignature")]
+        self.assertEqual(ts_rhythms, ["timeSignature/4", "timeSignatureC"])

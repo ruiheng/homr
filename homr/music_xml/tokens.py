@@ -153,10 +153,29 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
     for measure in measures:
         for group in measure:
             if group.rhythm.startswith("timeSignature"):
-                flush()
-                cur_ts = [s for s in group.symbols if s.rhythm.startswith("timeSignature")]
-                cur_exp = explicit_time_signature_length(group.rhythm)
-                cur_lens = []
+                ts_in_group = [s for s in group.symbols if s.rhythm.startswith("timeSignature")]
+                new_exp = next(
+                    (
+                        exp
+                        for s in ts_in_group
+                        if (exp := explicit_time_signature_length(s.rhythm)) is not None
+                    ),
+                    None,
+                )
+                if not cur_lens:
+                    if new_exp is None:
+                        if cur_exp is None:
+                            cur_ts = ts_in_group
+                    elif cur_exp == new_exp:
+                        cur_ts.extend(ts_in_group)
+                    else:
+                        cur_ts = ts_in_group
+                        cur_exp = new_exp
+                else:
+                    flush()
+                    cur_ts = ts_in_group
+                    cur_exp = new_exp
+                    cur_lens = []
         length_val = _measure_consensus_length(measure)
         if length_val > 0:
             cur_lens.append(length_val)
@@ -182,9 +201,14 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
         if exp_count * 20 >= len(sample) * 3:  # >= 15%
             continue
         for sym in ts_syms:
-            orig_denom = int(sym.rhythm.split("/")[1])
-            if (mode_len * orig_denom).denominator == 1 and not (
-                orig_denom == 8 and mode_len == Fraction(1, 1)
+            if explicit_time_signature_length(sym.rhythm) is None:
+                continue
+            _, _, denom_str = sym.rhythm.partition("/")
+            orig_denom = int(denom_str) if denom_str.isdigit() else None
+            if (
+                orig_denom is not None
+                and (mode_len * orig_denom).denominator == 1
+                and not (orig_denom == 8 and mode_len == Fraction(1, 1))
             ):
                 target_denom = orig_denom
             else:

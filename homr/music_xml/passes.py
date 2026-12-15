@@ -720,10 +720,13 @@ def _clef_bottom_line_diatonic(sign: str, line: str) -> int | None:
     return ref - 2 * (line_num - 1)
 
 
-def _shift_pitch_diatonic(pitch: m.Pitch, delta: int) -> None:
+def _shift_pitch_diatonic(
+    pitch: m.Pitch, delta: int, key_alters: dict[str, int] | None = None
+) -> None:
     if delta == 0:
         return
-    step_idx = _STEP_TO_INDEX.get(pitch.step)
+    old_step = pitch.step
+    step_idx = _STEP_TO_INDEX.get(old_step)
     if step_idx is None:
         return
     try:
@@ -732,8 +735,14 @@ def _shift_pitch_diatonic(pitch: m.Pitch, delta: int) -> None:
         return
     shifted = octave * 7 + step_idx + delta
     new_octave, new_step_idx = divmod(shifted, 7)
-    pitch.step = _DIATONIC_STEPS[new_step_idx]
+    new_step = _DIATONIC_STEPS[new_step_idx]
+    pitch.step = new_step
     pitch.octave = str(new_octave)
+    if key_alters:
+        cur_alter = 0 if pitch.alter is None else pitch.alter
+        if cur_alter == key_alters.get(old_step, 0):
+            new_k = key_alters.get(new_step, 0)
+            pitch.alter = new_k if new_k != 0 else None
 
 
 def reconcile_grand_staff_clefs(parts: list[m.Part]) -> None:
@@ -743,8 +752,9 @@ def reconcile_grand_staff_clefs(parts: list[m.Part]) -> None:
     a C clef (e.g. C4 tenor clef), shifting every note in that system by a ninth and
     breaking downstream parsers. Only runs on two-staff parts that already contain at
     least one G or F clef (leaving genuine single-staff viola/cello/trombone C clefs
-    and hypothetical all-C-clef early-keyboard scores untouched), and shifts pitches in
-    the affected clef scope by the exact staff-line diatonic offset.
+    and hypothetical all-C-clef early-keyboard scores untouched), shifts pitches in the
+    affected clef scope by the exact staff-line diatonic offset, and recomputes diatonic
+    `alter` values under the active key signature while preserving explicit accidentals.
     """
     for part in parts:
         if not part.has_two_staves:
@@ -759,32 +769,41 @@ def reconcile_grand_staff_clefs(parts: list[m.Part]) -> None:
 
         staff_targets: dict[int, tuple[str, str]] = {}
         for staff_num, default_target in ((1, ("G", "2")), (2, ("F", "4"))):
-            preferred = [
+            counts = Counter(
                 (c.sign, c.line)
                 for c in all_clefs
-                if c.staff == staff_num and (c.sign, c.line) == default_target
-            ]
-            staff_targets[staff_num] = preferred[0] if preferred else default_target
+                if c.staff == staff_num and c.sign in ("G", "F") and c.octave_change == 0
+            )
+            if counts:
+                staff_targets[staff_num] = max(
+                    counts,
+                    key=lambda target: (counts[target], target == default_target),
+                )
+            else:
+                staff_targets[staff_num] = default_target
 
+        key_alters: dict[str, int] = {}
         active_delta: dict[int, int] = {}
         for measure in part.measures:
-            # Process items in chronological order (clefs at the same time precede notes).
+            # Process items in chronological order (keys and clefs at the same time precede notes).
             ordered_items = sorted(
                 enumerate(measure.items),
                 key=lambda pair: (
                     pair[1].start if isinstance(pair[1], m.Note) else getattr(pair[1], "time", 0),
-                    0 if isinstance(pair[1], m.Clef) else 1,
+                    0 if isinstance(pair[1], (m.Key, m.Clef)) else 1,
                     pair[0],
                 ),
             )
             for _, item in ordered_items:
-                if isinstance(item, m.Clef):
+                if isinstance(item, m.Key):
+                    key_alters = _key_signature_alters(item.fifths)
+                elif isinstance(item, m.Clef):
                     if item.sign == "C" and item.staff in staff_targets:
                         target_sign, target_line = staff_targets[item.staff]
                         old_base = _clef_bottom_line_diatonic(item.sign, item.line)
                         new_base = _clef_bottom_line_diatonic(target_sign, target_line)
                         if old_base is not None and new_base is not None:
-                            active_delta[item.staff] = new_base - old_base
+                            active_delta[item.staff] = new_base - old_base - 7 * item.octave_change
                             item.sign = target_sign
                             item.line = target_line
                             item.octave_change = 0
@@ -795,4 +814,4 @@ def reconcile_grand_staff_clefs(parts: list[m.Part]) -> None:
                 elif isinstance(item, m.Note) and item.pitch is not None:
                     delta = active_delta.get(item.staff, 0)
                     if delta != 0:
-                        _shift_pitch_diatonic(item.pitch, delta)
+                        _shift_pitch_diatonic(item.pitch, delta, key_alters)
