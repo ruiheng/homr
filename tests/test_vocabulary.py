@@ -427,3 +427,32 @@ barline . . . . ."""
         self.assertEqual(
             EncodedSymbol("note_64", "C5", "_", "_", "_", "upper").as_triplet().rhythm, "note_96"
         )
+
+    def test_incomplete_two_note_tuplet_tail_is_stripped(self) -> None:
+        def sym(rhythm: str, pitch: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        header = [EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper")]
+        # 3/4 baselines
+        m_base = [sym("note_4", "C5"), sym("note_4", "D5"), sym("note_4", "E5"), bar]
+        # 5x note_6 (3.333 beats in 3/4): first 3 complete a 2-beat triplet, trailing 2 are invalid
+        m_five = [
+            sym("note_6", "A4"),
+            sym("note_6", "B4"),
+            sym("note_6", "C5"),
+            sym("note_6", "D5"),
+            sym("note_6", "E5"),
+            bar,
+        ]
+        # 1x note_4 + 2x note_6 (2.333 beats in 3/4): trailing 2 note_6 must be stripped -> 3x note_4
+        m_two = [sym("note_4", "C4"), sym("note_6", "D3"), sym("note_6", "C4"), bar]
+        result = remove_duplicated_symbols(header + m_five + m_two + m_base + m_base)
+        by_bar: list[list[str]] = [[]]
+        for s in result:
+            if s.rhythm == "barline":
+                by_bar.append([])
+            elif s.rhythm.startswith("note"):
+                by_bar[-1].append(s.rhythm)
+        self.assertEqual(by_bar[0], ["note_6", "note_6", "note_6", "note_4", "note_4"])
+        self.assertEqual(by_bar[1], ["note_4", "note_4", "note_4"])

@@ -937,12 +937,11 @@ def _fix_incomplete_tuplets_in_measure(
                 (cur_run[ri][3] - cur_run[ri][2] for ri in pending),
                 Fraction(0),
             )
-            if len(pending) == 1 or abs((raw + delta) - typical) <= abs(raw - typical):
-                for ri in pending:
-                    ci, idxs, _, _ = cur_run[ri]
-                    for si in idxs:
-                        updated[ci][si] = updated[ci][si].remove_tuplet()
-                raw += delta
+            for ri in pending:
+                ci, idxs, _, _ = cur_run[ri]
+                for si in idxs:
+                    updated[ci][si] = updated[ci][si].remove_tuplet()
+            raw += delta
 
         for ci, idxs in pos_events:
             syms = [updated[ci][si] for si in idxs]
