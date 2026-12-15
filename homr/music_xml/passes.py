@@ -457,7 +457,7 @@ def _linked_part_components(
 def reconcile_key_signatures(parts: list[m.Part]) -> None:
     """Smooth out line-start key-signature miscounts before tie/accidental passes.
 
-    1) Cross-part same-system consensus: among parts that agree on at least one
+    1) Cross-part same-system consensus: among parts that agree on at least half of shared
        pitched system (excluding transposing instruments), resolve same-sign/zero key
        disagreements on individual systems via system majority, breaking ties by
        page-wide pitched-system frequency.
