@@ -6,7 +6,7 @@ from fractions import Fraction
 
 from homr.music_xml import mapping
 from homr.music_xml import model as m
-from homr.music_xml.accidentals import add_accidentals
+from homr.music_xml.accidentals import _key_signature_alters, add_accidentals
 from homr.music_xml.builder import get_xml_voice
 from homr.music_xml.tuplets import mark_tuplets
 
@@ -270,3 +270,257 @@ def shorten_measure_rests_in_pickup(parts: list[m.Part]) -> None:
         if only_measure_rests and Fraction(measure.end(), part.divisions) > pickup:
             for note in notes:
                 note.duration = duration
+
+
+@dataclass
+class _SystemSlice:
+    measures: list[m.Measure]
+    leading_key: m.Key | None
+    ends_with_section_barline: bool
+    starts_with_repeat: bool
+
+
+def _leading_key(measure: m.Measure) -> m.Key | None:
+    """Leading key signature of a system's first measure (before any notes)."""
+    first_note = min((n.start for n in measure.notes()), default=None)
+    for item in measure.items:
+        if isinstance(item, m.Key) and (first_note is None or item.time <= first_note):
+            return item
+    return None
+
+
+def _ends_with_section_barline(measure: m.Measure) -> bool:
+    for item in measure.items:
+        if isinstance(item, m.Barline) and item.location != "left":
+            for child in item.children:
+                if isinstance(child, m.Repeat):
+                    return True
+                if isinstance(child, m.BarStyle) and child.style != "regular":
+                    return True
+    return False
+
+
+def _starts_with_repeat(measure: m.Measure) -> bool:
+    for item in measure.items:
+        if isinstance(item, m.Barline) and item.location == "left":
+            if any(isinstance(child, m.Repeat) for child in item.children):
+                return True
+    return False
+
+
+def _starts_new_system(measure: m.Measure) -> bool:
+    first_note = min((n.start for n in measure.notes()), default=None)
+    return any(
+        isinstance(item, m.NewSystem) and (first_note is None or item.time <= first_note)
+        for item in measure.items
+    )
+
+
+def _split_part_systems(part: m.Part) -> list[_SystemSlice]:
+    groups: list[list[m.Measure]] = []
+    for measure in part.measures:
+        if not groups or _starts_new_system(measure):
+            groups.append([measure])
+        else:
+            groups[-1].append(measure)
+    return [
+        _SystemSlice(
+            measures=group,
+            leading_key=_leading_key(group[0]),
+            ends_with_section_barline=_ends_with_section_barline(group[-1]),
+            starts_with_repeat=_starts_with_repeat(group[0]),
+        )
+        for group in groups
+    ]
+
+
+def _apply_key_correction(measures: list[m.Measure], leading_key: m.Key, new_fifths: int) -> None:
+    """Update a system's leading key and shift diatonic sounding pitches on changed steps."""
+    old_fifths = leading_key.fifths
+    if old_fifths == new_fifths:
+        return
+    leading_key.fifths = new_fifths
+    old_alters = _key_signature_alters(old_fifths)
+    new_alters = _key_signature_alters(new_fifths)
+    changed_steps = {s for s in "CDEFGAB" if old_alters.get(s, 0) != new_alters.get(s, 0)}
+    if not changed_steps:
+        return
+    for measure in measures:
+        stop_time: int | None = None
+        for item in measure.items:
+            if isinstance(item, m.Key) and item is not leading_key:
+                stop_time = item.time if stop_time is None else min(stop_time, item.time)
+        for note in measure.notes():
+            if stop_time is not None and note.start >= stop_time:
+                continue
+            if note.pitch is None or note.pitch.step not in changed_steps:
+                continue
+            cur_alter = 0 if note.pitch.alter is None else note.pitch.alter
+            old_k = old_alters.get(note.pitch.step, 0)
+            if cur_alter == old_k:
+                new_k = new_alters.get(note.pitch.step, 0)
+                note.pitch.alter = new_k if new_k != 0 else None
+        if stop_time is not None:
+            break
+
+
+def _linked_part_components(
+    part_systems: list[list[_SystemSlice]],
+) -> list[list[int]]:
+    """Group parts that share the same key signature on at least one system.
+
+    Transposing instruments keep a constant key offset from concert-pitch parts on
+    every system, so they never land in the same component.
+    """
+    n_parts = len(part_systems)
+    adj: dict[int, set[int]] = {i: set() for i in range(n_parts)}
+    max_sys = max((len(s) for s in part_systems), default=0)
+    for sys_idx in range(max_sys):
+        by_key: dict[int, list[int]] = defaultdict(list)
+        for p_idx, systems in enumerate(part_systems):
+            if sys_idx < len(systems) and systems[sys_idx].leading_key is not None:
+                by_key[systems[sys_idx].leading_key.fifths].append(p_idx)  # type: ignore[union-attr]
+        for group in by_key.values():
+            if len(group) >= 2:
+                for a in group:
+                    for b in group:
+                        if a != b:
+                            adj[a].add(b)
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for start in range(n_parts):
+        if start in visited:
+            continue
+        comp: list[int] = []
+        stack = [start]
+        visited.add(start)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        components.append(sorted(comp))
+    return components
+
+
+def reconcile_key_signatures(parts: list[m.Part]) -> None:
+    """Smooth out line-start key-signature miscounts before tie/accidental passes.
+
+    1) Cross-part same-system consensus: among parts that agree on at least one
+       system (excluding transposing instruments), resolve same-sign/zero key
+       disagreements on individual systems via system majority, breaking ties by
+       page-wide frequency.
+    2) Within-part cross-system flicker cleanup: fix isolated flanked miscounts
+       (e.g. [-5, -3, -5]) and dense-key system-0 under-counts (e.g. [-3, -5, -5]
+       without a section barline) without touching genuine modulations.
+    """
+    if not parts:
+        return
+    part_systems = [_split_part_systems(part) for part in parts]
+
+    # Phase 1: Cross-part same-system consensus
+    if len(parts) >= 2:
+        for comp in _linked_part_components(part_systems):
+            if len(comp) < 2:
+                continue
+            page_counts = Counter(
+                sys.leading_key.fifths
+                for p_idx in comp
+                for sys in part_systems[p_idx]
+                if sys.leading_key is not None
+            )
+            max_sys = max(len(part_systems[p_idx]) for p_idx in comp)
+            for sys_idx in range(max_sys):
+                entries = [
+                    (p_idx, part_systems[p_idx][sys_idx])
+                    for p_idx in comp
+                    if sys_idx < len(part_systems[p_idx])
+                    and part_systems[p_idx][sys_idx].leading_key is not None
+                ]
+                if len(entries) < 2:
+                    continue
+                sys_counts = Counter(sys.leading_key.fifths for _, sys in entries)  # type: ignore[union-attr]
+                if len(sys_counts) <= 1:
+                    continue
+                ranked = sorted(
+                    sys_counts,
+                    key=lambda k: (sys_counts[k], page_counts[k]),
+                    reverse=True,
+                )
+                winner = ranked[0]
+                runner_up = ranked[1]
+                if (sys_counts[winner], page_counts[winner]) == (
+                    sys_counts[runner_up],
+                    page_counts[runner_up],
+                ):
+                    continue
+                for _, sys in entries:
+                    lk = sys.leading_key
+                    if lk is None or lk.fifths == winner:
+                        continue
+                    if lk.fifths * winner >= 0:
+                        _apply_key_correction(sys.measures, lk, winner)
+
+    # Phase 2: Within-part cross-system flicker cleanup
+    for systems in part_systems:
+        keyed = [(idx, sys) for idx, sys in enumerate(systems) if sys.leading_key is not None]
+        if len(keyed) < 3:
+            continue
+        fifths_seq = [sys.leading_key.fifths for _, sys in keyed]  # type: ignore[union-attr]
+        counts = Counter(fifths_seq)
+        if len(counts) <= 1:
+            continue
+        dom, dom_count = counts.most_common(1)[0]
+        if dom_count < 2:
+            continue
+        # B1: Isolated flanked flicker (or recurring flicker key that reverts to dom)
+        reverted_keys: set[int] = set()
+        for pos, k in enumerate(fifths_seq):
+            if k == dom:
+                continue
+            has_dom_after = dom in fifths_seq[pos + 1 :]
+            has_dom_before = dom in fifths_seq[:pos]
+            if has_dom_before and has_dom_after:
+                reverted_keys.add(k)
+        for pos, (sys_idx, sys) in enumerate(keyed):
+            lk = sys.leading_key
+            if lk is None or lk.fifths == dom:
+                continue
+            if lk.fifths * dom < 0 or abs(lk.fifths - dom) > 2:
+                continue
+            has_dom_before = dom in fifths_seq[:pos]
+            has_dom_after = dom in fifths_seq[pos + 1 :]
+            flanked = has_dom_before and has_dom_after
+            recurring_flicker = lk.fifths in reverted_keys and (has_dom_before or has_dom_after)
+            if not (flanked or recurring_flicker):
+                continue
+            prev_section = sys_idx > 0 and (
+                systems[sys_idx - 1].ends_with_section_barline or sys.starts_with_repeat
+            )
+            next_section = sys_idx + 1 < len(systems) and (
+                sys.ends_with_section_barline or systems[sys_idx + 1].starts_with_repeat
+            )
+            if prev_section and next_section:
+                continue
+            _apply_key_correction(sys.measures, lk, dom)
+
+        # B2: System-0 dense-key under-count (e.g. [-3, -5, -5] with time sig crowding)
+        rest_fifths = [sys.leading_key.fifths for _, sys in keyed[1:]]  # type: ignore[union-attr]
+        first_sys_idx, first_sys = keyed[0]
+        first_lk = first_sys.leading_key
+        if first_lk is not None and len(rest_fifths) >= 2 and len(set(rest_fifths)) == 1:
+            k_rest = rest_fifths[0]
+            k0 = first_lk.fifths
+            section_after_first = first_sys.ends_with_section_barline or (
+                first_sys_idx + 1 < len(systems) and systems[first_sys_idx + 1].starts_with_repeat
+            )
+            if (
+                not section_after_first
+                and abs(k_rest) >= 3
+                and k0 * k_rest >= 0
+                and abs(k0) < abs(k_rest)
+                and abs(k_rest - k0) <= 2
+            ):
+                _apply_key_correction(first_sys.measures, first_lk, k_rest)

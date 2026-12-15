@@ -449,13 +449,20 @@ def download_weights(segnet_use_gpu: bool, transformer_use_gpu: bool, coreml_enc
 
 
 def run_homr(
-    images: list, config: ProcessingConfig, xml_generator_args: XmlGeneratorArguments
+    images: list,
+    config: ProcessingConfig,
+    xml_generator_args: XmlGeneratorArguments,
+    *,
+    merge: bool = True,
 ) -> None:
     """
-    Runs homr on all images in a list and merges them into musicxml using relieur
+    Runs homr on all images in a list, threading time signatures across pages.
+    When merge=True (default), merges them into one musicxml using relieur;
+    when merge=False (--per-page), keeps each page's own .musicxml output.
     """
-    eprint("Merging", len(images), "files:", images)
+    eprint("Merging" if merge else "Processing per page", len(images), "files:", images)
     xml_paths = []
+    had_unexpected_error = False
     # Each page continues in the time signature the previous page ends in
     times: list[TimeSignature | None] | None = None
     for image_file in images:
@@ -471,10 +478,16 @@ def run_homr(
                 eprint(f"Skipping empty page ({image_file}): {e}")
                 continue
             eprint(f"An error occurred while processing {image_file}: {e}")
-            raise
+            if merge:
+                raise
+            had_unexpected_error = True
 
     if not xml_paths:
+        if had_unexpected_error:
+            raise RuntimeError("Failed to process any page")
         raise NoStaffDetectedError("No staffs found on any page")
+    if not merge:
+        return
     output_path = replace_extension(images[0], ".musicxml")
     if len(xml_paths) == 1:
         if xml_paths[0] != output_path:
@@ -543,6 +556,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--no-title", action="store_true", help="Don't detect title for faster inference"
+    )
+    parser.add_argument(
+        "--per-page",
+        action="store_true",
+        help="Write one .musicxml per input image instead of merging multiple images, "
+        + "while still inheriting time signatures across pages",
     )
 
     args = parser.parse_args()
@@ -633,7 +652,7 @@ def main() -> None:
     if images_to_combine:
         # After collectiong all images we run homr on them
         try:
-            run_homr(images_to_combine, config, xml_generator_args)
+            run_homr(images_to_combine, config, xml_generator_args, merge=not args.per_page)
         except (InvalidProgramArgumentException, NoStaffDetectedError) as e:
             eprint(str(e))
             sys.exit(2)

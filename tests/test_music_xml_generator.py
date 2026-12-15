@@ -478,13 +478,11 @@ barline . . . . ."""
 
         See tabi.jpg measure 9 for an example.
         """
-        chord = SymbolChord(
-            [
-                EncodedSymbol("note_12", position="upper"),
-                EncodedSymbol("note_12", position="upper"),
-                EncodedSymbol("rest_8", position="lower"),
-            ]
-        )
+        chord = SymbolChord([
+            EncodedSymbol("note_12", position="upper"),
+            EncodedSymbol("note_12", position="upper"),
+            EncodedSymbol("rest_8", position="lower"),
+        ])
         first, second = chord.into_positions()
 
         self.assertEqual(first.symbols, [EncodedSymbol("rest_8", position="lower")])
@@ -740,17 +738,15 @@ barline . . . . ."""
         xml = generate_xml(XmlGeneratorArguments(), [tokens], "")
         self.assertEqual(
             _onsets(xml),
-            sorted(
-                [
-                    ("1", "C5", 0.0),
-                    ("1", "D5", 1.0),
-                    ("1", "E5", 2.0),
-                    ("2", "C3", 0.0),
-                    ("2", "E3", 0.5),
-                    ("2", "G3", 1.5),
-                    ("2", "C3", 2.0),
-                ]
-            ),
+            sorted([
+                ("1", "C5", 0.0),
+                ("1", "D5", 1.0),
+                ("1", "E5", 2.0),
+                ("2", "C3", 0.0),
+                ("2", "E3", 0.5),
+                ("2", "G3", 1.5),
+                ("2", "C3", 2.0),
+            ]),
         )
 
     def test_independent_hands_in_elijah_measure(self) -> None:
@@ -1254,3 +1250,176 @@ barline . . . . ."""
         xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(tokens.splitlines())], "")
         beats = [t.findtext("beats") for t in xml.iter("time")]
         self.assertEqual(beats, ["4", "2", "4", "4"])
+
+    def test_reconcile_key_signatures_cross_part_fixes_flicker_and_diatonic_pitches(self) -> None:
+        """A two-part score where P1 miscounts -5 as -3 on systems 1 and 4 is fixed from P2."""
+        p1 = read_token_lines("""clef_G2 . . . . upper
+keySignature_-3 . . . . .
+timeSignature/4 . . . . .
+note_4 D4 _ _ _ upper
+note_4 G4 _ _ _ upper
+note_4 G4 # _ _ upper
+note_4 A4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 D4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-3 . . . . .
+note_1 D4 _ _ _ upper
+barline . . . . .""".splitlines())
+        p2 = read_token_lines("""clef_F4 . . . . upper
+keySignature_-5 . . . . .
+timeSignature/4 . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_F4 . . . . upper
+keySignature_-5 . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_F4 . . . . upper
+keySignature_-5 . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_F4 . . . . upper
+keySignature_-5 . . . . .
+note_1 D3 b _ _ upper
+barline . . . . .""".splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [p1, p2], "")
+        part1 = xml.findall("part")[0]
+        fifths = [k.findtext("fifths") for k in part1.iter("key")]
+        self.assertEqual(fifths, ["-5", "-5", "-5", "-5"])
+        m1_notes = part1.findall("measure")[0].findall("note")
+        # Diatonic D4/G4 shifted to -1 (no printed accidental), explicit G#4 stays +1 (sharp)
+        self.assertEqual([n.findtext("pitch/alter") for n in m1_notes], ["-1", "-1", "1", "-1"])
+        self.assertEqual([n.findtext("accidental") for n in m1_notes], [None, None, "sharp", None])
+        m4_note = part1.findall("measure")[3].find("note")
+        assert m4_note is not None
+        self.assertEqual(m4_note.findtext("pitch/alter"), "-1")
+
+    def test_reconcile_key_signatures_keeps_transposing_parts_untouched(self) -> None:
+        """Transposing parts with a constant key offset across all systems must not be altered."""
+        clarinet = read_token_lines("""clef_G2 . . . . upper
+keySignature_2 . . . . .
+timeSignature/4 . . . . .
+note_1 F4 # _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_2 . . . . .
+note_1 C4 # _ _ upper
+barline . . . . .""".splitlines())
+        piano = read_token_lines("""clef_G2 . . . . upper
+keySignature_0 . . . . .
+timeSignature/4 . . . . .
+note_1 C4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_0 . . . . .
+note_1 G4 _ _ _ upper
+barline . . . . .""".splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [clarinet, piano], "")
+        parts = xml.findall("part")
+        self.assertEqual([k.findtext("fifths") for k in parts[0].iter("key")], ["2", "2"])
+        self.assertEqual([k.findtext("fifths") for k in parts[1].iter("key")], ["0", "0"])
+
+    def test_reconcile_key_signatures_single_part_flanked_and_system0_undercount(self) -> None:
+        """Single-part flanked flicker [-5, -3, -5] and system-0 dense under-count [-3, -5, -5]."""
+        flanked = read_token_lines("""clef_G2 . . . . upper
+keySignature_-5 . . . . .
+timeSignature/4 . . . . .
+note_1 D4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-3 . . . . .
+note_1 D4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 D4 b _ _ upper
+barline . . . . .""".splitlines())
+        xml1 = generate_xml(XmlGeneratorArguments(), [flanked], "")
+        self.assertEqual([k.findtext("fifths") for k in xml1.iter("key")], ["-5", "-5", "-5"])
+        self.assertEqual(
+            [n.findtext("pitch/alter") for n in xml1.findall("part/measure/note")],
+            ["-1", "-1", "-1"],
+        )
+
+        sys0 = read_token_lines("""clef_G2 . . . . upper
+keySignature_-3 . . . . .
+timeSignature/4 . . . . .
+note_1 G4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .""".splitlines())
+        xml2 = generate_xml(XmlGeneratorArguments(), [sys0], "")
+        self.assertEqual([k.findtext("fifths") for k in xml2.iter("key")], ["-5", "-5", "-5"])
+        self.assertEqual(
+            [n.findtext("pitch/alter") for n in xml2.findall("part/measure/note")],
+            ["-1", "-1", "-1"],
+        )
+
+    def test_reconcile_key_signatures_preserves_genuine_modulation(self) -> None:
+        """A real modulation across sections (0, 0 -> 1, 1 or after double barline) stays intact."""
+        modulation = read_token_lines("""clef_G2 . . . . upper
+keySignature_0 . . . . .
+timeSignature/4 . . . . .
+note_1 F4 _ _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_0 . . . . .
+note_1 F4 _ _ _ upper
+doublebarline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_1 . . . . .
+note_1 F4 # _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_1 . . . . .
+note_1 F4 # _ _ upper
+barline . . . . .""".splitlines())
+        xml = generate_xml(XmlGeneratorArguments(), [modulation], "")
+        self.assertEqual([k.findtext("fifths") for k in xml.iter("key")], ["0", "0", "1", "1"])
+
+        section_mod = read_token_lines("""clef_G2 . . . . upper
+keySignature_-3 . . . . .
+timeSignature/4 . . . . .
+note_1 G4 _ _ _ upper
+doublebarline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .
+newline . . . . .
+clef_G2 . . . . upper
+keySignature_-5 . . . . .
+note_1 G4 b _ _ upper
+barline . . . . .""".splitlines())
+        xml2 = generate_xml(XmlGeneratorArguments(), [section_mod], "")
+        self.assertEqual([k.findtext("fifths") for k in xml2.iter("key")], ["-3", "-5", "-5"])
