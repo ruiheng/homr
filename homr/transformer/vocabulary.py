@@ -968,7 +968,17 @@ def _positions_with_spurious_tuplets(
         plain = plain_durs.get(pos, Fraction(0))
         if raw <= 0 or plain == raw:
             continue
-        other_raw = [d for p2, d in raw_durs.items() if p2 != pos and d > 0]
+        other_raw = [
+            d
+            for p2, d in raw_durs.items()
+            if p2 != pos
+            and d > 0
+            and (
+                p2 not in tuplet_positions
+                or plain_durs.get(p2, Fraction(0)) > typical
+                or (plain != typical and plain_durs.get(p2, Fraction(0)) != typical)
+            )
+        ]
         aligned_with_peer = (
             _is_power_of_two(raw.denominator) and bool(other_raw) and raw == max(other_raw)
         )

@@ -377,8 +377,9 @@ def _choose_triplets(
             break
         chosen.append(best)
         triplets, breaks = triplets | best, best_breaks
-    # If any voice started below `expected` and was compressed further below `expected`
-    # via partial-bar peer alignment, commit only if it lands exactly on the peer length.
+    # If any voice ended strictly further from `expected` than where it started
+    # (only reachable via the partial-bar peer-alignment escape hatch), commit
+    # only when it lands exactly on the peer length.
     if chosen and expected is not None:
         final_durs = _voice_durations(measure, triplets)
         affected_all = {
@@ -389,7 +390,7 @@ def _choose_triplets(
         for v in affected_all:
             init_v = initial_durs.get(v, Fraction(0))
             fin_v = final_durs.get(v, Fraction(0))
-            if init_v < expected and fin_v < init_v and fin_v != peer_final:
+            if abs(fin_v - expected) > abs(init_v - expected) and fin_v != peer_final:
                 return []
     return chosen
 
@@ -440,66 +441,77 @@ def _choose_uniform_triplets(
             val = vals.pop() if all(matches) and len(vals) == 1 else ""
             voice_runs[v].append((pos, val, idxs))
 
-    # Each voice must have a contiguous plain run of at least `need_chords` (3k, k>=2)
-    # chords whose trailing `need_chords` span equals `target_plain_dur`, covering the
-    # exact same measure chord span across all voices, with at least one voice anchored
-    # at `len(run) == need_chords` so the triplet boundary is never arbitrary.
-    selected_groups: dict[str, list[list[int]]] = {}
-    span_start: int | None = None
-    span_end: int | None = None
-    anchored = False
+    # Collect candidate half-open chord intervals [span_start, span_limit) established
+    # by any anchor voice whose maximal uniform plain run has exact length `need_chords`
+    # (3k, k >= 2), so the triplet boundary is symmetric and never arbitrary.
+    anchor_spans: set[tuple[int, int]] = set()
     for v in voices:
         entries = voice_runs[v]
-        chosen_run: list[tuple[int, str, list[int]]] | None = None
-        is_exact_run = False
-        i = len(entries) - 1
-        while i >= 0:
+        i = 0
+        while i < len(entries):
             val = entries[i][1]
             if not val:
-                i -= 1
+                i += 1
                 continue
             j = i
-            while j >= 0 and entries[j][1] == val:
-                j -= 1
-            run = entries[j + 1 : i + 1]
-            note_dur = Fraction(1, int(val))
-            need_chords = target_plain_dur / note_dur
+            while j < len(entries) and entries[j][1] == val:
+                j += 1
+            need_chords = target_plain_dur / Fraction(1, int(val))
             if (
                 need_chords.denominator == 1
                 and int(need_chords) >= 6
                 and int(need_chords) % 3 == 0
-                and len(run) >= int(need_chords)
+                and (j - i) == int(need_chords)
             ):
-                tail = run[-int(need_chords) :]
-                if any(
-                    symbols[idx].rhythm.startswith("note") for _, _, idxs in tail for idx in idxs
-                ):
-                    chosen_run = tail
-                    is_exact_run = len(run) == int(need_chords)
-                    break
+                span_start = entries[i][0]
+                span_limit = entries[j][0] if j < len(entries) else len(measure)
+                anchor_spans.add((span_start, span_limit))
             i = j
-        if chosen_run is None:
-            return []
-        if is_exact_run:
-            anchored = True
-        r_start, r_end = chosen_run[0][0], chosen_run[-1][0]
-        if span_start is None:
-            span_start, span_end = r_start, r_end
-        elif span_start != r_start or span_end != r_end:
-            return []
-        selected_groups[v] = [
-            [idx for _, _, idxs in chosen_run[k : k + 3] for idx in idxs]
-            for k in range(0, len(chosen_run), 3)
-        ]
-    if not anchored:
-        return []
 
-    candidate_all = frozenset(idx for gs in selected_groups.values() for g in gs for idx in g)
-    if _count_breaks(measure, existing | candidate_all)[0] != 0:
+    valid_matches: list[dict[str, list[list[int]]]] = []
+    for span_start, span_limit in sorted(anchor_spans):
+        selected_groups: dict[str, list[list[int]]] = {}
+        ok = True
+        for v in voices:
+            sub = [e for e in voice_runs[v] if span_start <= e[0] < span_limit]
+            if not sub or sub[0][0] != span_start:
+                ok = False
+                break
+            val = sub[0][1]
+            if not val or any(e[1] != val for e in sub):
+                ok = False
+                break
+            need_chords = target_plain_dur / Fraction(1, int(val))
+            if (
+                need_chords.denominator != 1
+                or int(need_chords) < 6
+                or int(need_chords) % 3 != 0
+                or len(sub) != int(need_chords)
+            ):
+                ok = False
+                break
+            if not any(
+                symbols[idx].rhythm.startswith("note") for _, _, idxs in sub for idx in idxs
+            ):
+                ok = False
+                break
+            selected_groups[v] = [
+                [idx for _, _, idxs in sub[k : k + 3] for idx in idxs]
+                for k in range(0, len(sub), 3)
+            ]
+        if not ok:
+            continue
+        candidate_all = frozenset(idx for gs in selected_groups.values() for g in gs for idx in g)
+        if _count_breaks(measure, existing | candidate_all)[0] != 0:
+            continue
+        after = _voice_durations(measure, existing | candidate_all)
+        if any(d != expected for d in after.values()):
+            continue
+        valid_matches.append(selected_groups)
+
+    if len(valid_matches) != 1:
         return []
-    after = _voice_durations(measure, existing | candidate_all)
-    if any(d != expected for d in after.values()):
-        return []
+    selected_groups = valid_matches[0]
 
     group_counts = {len(gs) for gs in selected_groups.values()}
     if len(group_counts) == 1:
@@ -722,13 +734,38 @@ def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbo
     measures = _split_into_measures(symbols)
     expected = _expected_measure_lengths(symbols, measures)
     confirmed = _confirmed_expected_flags(symbols, measures, expected)
-    chosen: list[list[frozenset[int]]] = []
+    picked_per_measure: list[list[frozenset[int]]] = []
+    uniform_per_measure: list[list[frozenset[int]]] = []
     for measure, exp, is_conf in zip(measures, expected, confirmed, strict=True):
         picked = _choose_triplets(measure, symbols, exp)
         existing = frozenset().union(*picked) if picked else frozenset()
         extra = _choose_uniform_triplets(measure, symbols, existing, exp, is_conf)
-        chosen.append(picked + extra)
-    shown = _count_by_note_value(symbols, chosen)
+        picked_per_measure.append(picked)
+        uniform_per_measure.append(extra)
+    # Uniform-triplet bundles must commit atomically per measure so mixed-value voices
+    # can never be partially accepted when one note value falls below the page gate.
+    active_uniform = list(uniform_per_measure)
+    while True:
+        shown = _count_by_note_value(
+            symbols,
+            [p + u for p, u in zip(picked_per_measure, active_uniform, strict=True)],
+        )
+        next_uniform = [
+            (
+                extra
+                if extra
+                and all(
+                    shown[_note_value(symbols, indices)] >= _MIN_TRIPLETS_ON_A_PAGE
+                    for indices in extra
+                )
+                else []
+            )
+            for extra in active_uniform
+        ]
+        if next_uniform == active_uniform:
+            break
+        active_uniform = next_uniform
+    chosen = [p + u for p, u in zip(picked_per_measure, active_uniform, strict=True)]
     triplets = {
         index
         for in_measure in chosen

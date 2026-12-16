@@ -490,3 +490,121 @@ timeSignature12/8 . . . . ."""
         cleaned = _fix_over_eager_tuplets(sort_token_chords(voice))
         flat = [s for chord in cleaned for s in chord]
         self.assertEqual(_rhythms(flat, "upper"), ["note_24"] * 54)
+
+    def test_fix_over_eager_tuplets_strips_mutual_spurious_tuplets_matching_typical(self) -> None:
+        """Dual-hand 6x note_12 in 6/8 (plain=3/4==typical) must not protect each other."""
+        header_68 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature6/8 . . . . ."""
+        clean_68 = "\n".join([
+            *["note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower"] * 6,
+            BARLINE,
+        ])
+        mutual_spurious = "\n".join([
+            *["note_12 C5 _ _ _ upper&note_12 C3 _ _ _ lower"] * 6,
+            BARLINE,
+        ])
+        voice = _voice(header_68, clean_68, clean_68, mutual_spurious)
+        cleaned = _fix_over_eager_tuplets(sort_token_chords(voice))
+        flat = [s for chord in cleaned for s in chord]
+        self.assertEqual(_rhythms(flat, "upper"), ["note_8"] * 18)
+        self.assertEqual(_rhythms(flat, "lower"), ["note_8"] * 18)
+
+    def test_fix_over_eager_tuplets_preserves_dual_hand_half_bar_triplets_in_12_8(self) -> None:
+        """In 12/8, dual-hand 6/8 half-bar 18x note_24 (plain=9/8 != 12/8) stays tuplet."""
+        header_12_8 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature12/8 . . . . ."""
+        full_12_8 = "\n".join([
+            *["note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower"] * 12,
+            BARLINE,
+        ])
+        dual_half = "\n".join([
+            *["note_24 C5 _ _ _ upper&note_24 C3 _ _ _ lower"] * 18,
+            BARLINE,
+        ])
+        voice = _voice(header_12_8, full_12_8, full_12_8, dual_half)
+        cleaned = _fix_over_eager_tuplets(sort_token_chords(voice))
+        flat = [s for chord in cleaned for s in chord]
+        self.assertEqual(_rhythms(flat, "upper"), ["note_8"] * 24 + ["note_24"] * 18)
+        self.assertEqual(_rhythms(flat, "lower"), ["note_8"] * 24 + ["note_24"] * 18)
+
+    def test_choose_triplets_rejects_crossover_compression_missing_peer(self) -> None:
+        """Voice above expected (17/16) must not cross below (13/16) without hitting peer (5/8)."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        # Upper: 4 quarters + 16th = 17/16 (> 1). Lower: half + eighth = 5/8 (peer < 1).
+        # Compressing the first 3 quarters to quarter-triplets reduces breaks (3 -> 2)
+        # by aligning chord 3 with lower's half note, but moves upper to 13/16: strictly
+        # further from expected=1 (3/16 > 1/16) while missing peer=5/8.
+        bar = "\n".join([
+            "note_4 C5 _ _ _ upper&note_2 C3 _ _ _ lower",
+            "note_4 D5 _ _ _ upper",
+            "note_4 E5 _ _ _ upper",
+            "note_4 F5 _ _ _ upper&note_8 D3 _ _ _ lower",
+            "note_16 G5 _ _ _ upper",
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_44, bar, bar, bar))
+        self.assertEqual(
+            _rhythms(res, "upper"), ["note_4", "note_4", "note_4", "note_4", "note_16"] * 3
+        )
+
+    def test_uniform_triplets_restore_symmetrically_at_start_of_bar(self) -> None:
+        """Beats 1-2 unmarked triplets + beat 3 plain (quarter vs 2 eighths) in 3/4."""
+        header_34 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature3/4 . . . . ."""
+        clean_34 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+barline . . . . ."""
+        leading_triplets_bar = "\n".join([
+            *["note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower"] * 6,
+            "note_4 C5 _ _ _ upper&note_8 C3 _ _ _ lower",
+            "note_8 D3 _ _ _ lower",
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(
+            _voice(header_34, clean_34, clean_34, leading_triplets_bar, leading_triplets_bar)
+        )
+        self.assertEqual(
+            _rhythms(res, "upper"), ["note_4"] * 6 + (["note_12"] * 6 + ["note_4"]) * 2
+        )
+        self.assertEqual(
+            _rhythms(res, "lower"),
+            ["note_4"] * 6 + (["note_12"] * 6 + ["note_8", "note_8"]) * 2,
+        )
+
+    def test_uniform_triplets_mixed_subdivision_gates_atomically(self) -> None:
+        """Mixed 12x16th vs 6x8th bar must not partially convert 16ths when 8ths < 3 groups."""
+        header_34 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature3/4 . . . . ."""
+        clean_34 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+barline . . . . ."""
+        mixed_sub_lines = ["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"]
+        for _ in range(6):
+            mixed_sub_lines.append("note_16 D5 _ _ _ upper&note_8 D3 _ _ _ lower")
+            mixed_sub_lines.append("note_16 E5 _ _ _ upper")
+        mixed_sub_lines.append(BARLINE)
+        mixed_sub_bar = "\n".join(mixed_sub_lines)
+        # Single bar has 4x16th groups (>=3) but only 2x8th groups (<3): must reject atomically
+        res_one = restore_unmarked_triplets(_voice(header_34, clean_34, clean_34, mixed_sub_bar))
+        self.assertEqual(_rhythms(res_one, "upper"), ["note_4"] * 6 + ["note_4"] + ["note_16"] * 12)
+        self.assertEqual(_rhythms(res_one, "lower"), ["note_4"] * 6 + ["note_4"] + ["note_8"] * 6)
+        # Two bars have 8x16th (>=3) and 4x8th (>=3): both voices convert cleanly together
+        res_two = restore_unmarked_triplets(
+            _voice(header_34, clean_34, clean_34, mixed_sub_bar, mixed_sub_bar)
+        )
+        self.assertEqual(
+            _rhythms(res_two, "upper"),
+            ["note_4"] * 6 + (["note_4"] + ["note_24"] * 12) * 2,
+        )
+        self.assertEqual(
+            _rhythms(res_two, "lower"),
+            ["note_4"] * 6 + (["note_4"] + ["note_12"] * 6) * 2,
+        )
