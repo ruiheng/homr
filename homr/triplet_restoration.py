@@ -754,6 +754,42 @@ def _choose_quintuplets(
     return chosen, frozenset(remnant_overrides)
 
 
+class _PageGateBundle(NamedTuple):
+    required: tuple[str, ...]
+    contributions: tuple[tuple[str, int], ...]
+
+
+def _resolve_page_gate(
+    base_counts: Counter[str],
+    bundles: list[_PageGateBundle | None],
+    min_count: int,
+) -> tuple[list[bool], Counter[str]]:
+    """
+    Greatest fixed point for atomic per-measure page gating.
+
+    Each non-None bundle declares the note values that must all meet ``min_count``
+    for the measure's bundle to survive, and the ``(note_value, weight)`` counts it
+    contributes while active. Dropping a bundle removes its contributions and
+    re-evaluates until convergence.
+    """
+    active = [bundle is not None for bundle in bundles]
+    while True:
+        counts = Counter(base_counts)
+        for is_active, bundle in zip(active, bundles, strict=True):
+            if is_active and bundle is not None:
+                for value, weight in bundle.contributions:
+                    counts[value] += weight
+        next_active = [
+            is_active
+            and bundle is not None
+            and all(counts[value] >= min_count for value in bundle.required)
+            for is_active, bundle in zip(active, bundles, strict=True)
+        ]
+        if next_active == active:
+            return active, counts
+        active = next_active
+
+
 def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     """
     Restore 5:4 quintuplets whose symbols were misclassified as 3:2 triplets (e.g.
@@ -766,23 +802,29 @@ def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
         _choose_quintuplets(measure, symbols, exp)
         for measure, exp in zip(measures, expected, strict=True)
     ]
-    plain_counts: Counter[str] = Counter()
-    for in_measure, _ in results_per_measure:
-        for cand in in_measure:
-            if not cand.has_tup:
-                plain_counts[cand.value] += cand.group_count
+    # `_choose_quintuplets` proves 0 breaks and exact expected length only when all
+    # candidates in a measure commit together, so gate each measure atomically.
+    bundles = [
+        (
+            _PageGateBundle(
+                required=tuple(cand.value for cand in in_measure if not cand.has_tup),
+                contributions=tuple(
+                    (cand.value, cand.group_count) for cand in in_measure if not cand.has_tup
+                ),
+            )
+            if in_measure
+            else None
+        )
+        for in_measure, _ in results_per_measure
+    ]
+    surviving, _ = _resolve_page_gate(Counter(), bundles, _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE)
 
     quintuplets: set[int] = set()
     stripped_remnants: set[int] = set()
-    for in_measure, remnants in results_per_measure:
-        accepted = [
-            cand
-            for cand in in_measure
-            if cand.has_tup or plain_counts[cand.value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
-        ]
-        if not accepted or (remnants and len(accepted) != len(in_measure)):
+    for is_active, (in_measure, remnants) in zip(surviving, results_per_measure, strict=True):
+        if not is_active:
             continue
-        for cand in accepted:
+        for cand in in_measure:
             quintuplets.update(cand.indices)
         stripped_remnants.update(remnants)
     if not quintuplets and not stripped_remnants:
@@ -815,30 +857,30 @@ def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbo
         extra = _choose_uniform_triplets(measure, symbols, existing, exp, is_conf)
         picked_per_measure.append(picked)
         uniform_per_measure.append(extra)
-    # Uniform-triplet bundles must commit atomically per measure so mixed-value voices
-    # can never be partially accepted when one note value falls below the page gate.
-    active_uniform = list(uniform_per_measure)
-    while True:
-        shown = _count_by_note_value(
-            symbols,
-            [p + u for p, u in zip(picked_per_measure, active_uniform, strict=True)],
-        )
-        next_uniform = [
-            (
-                extra
-                if extra
-                and all(
-                    shown[_note_value(symbols, indices)] >= _MIN_TRIPLETS_ON_A_PAGE
-                    for indices in extra
-                )
-                else []
+    # Uniform-triplet bundles are proved break-free only with their measure's `picked`
+    # triplets also applied, so each bundle gates atomically on `picked + extra`.
+    bundles = [
+        (
+            _PageGateBundle(
+                required=tuple(_note_value(symbols, indices) for indices in (picked + extra)),
+                contributions=tuple((_note_value(symbols, indices), 1) for indices in extra),
             )
-            for extra in active_uniform
-        ]
-        if next_uniform == active_uniform:
-            break
-        active_uniform = next_uniform
-    chosen = [p + u for p, u in zip(picked_per_measure, active_uniform, strict=True)]
+            if extra
+            else None
+        )
+        for picked, extra in zip(picked_per_measure, uniform_per_measure, strict=True)
+    ]
+    surviving_uniform, shown = _resolve_page_gate(
+        _count_by_note_value(symbols, picked_per_measure),
+        bundles,
+        _MIN_TRIPLETS_ON_A_PAGE,
+    )
+    chosen = [
+        picked + (extra if is_active else [])
+        for picked, extra, is_active in zip(
+            picked_per_measure, uniform_per_measure, surviving_uniform, strict=True
+        )
+    ]
     triplets = {
         index
         for in_measure in chosen

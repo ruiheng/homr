@@ -1062,7 +1062,11 @@ def _fix_incomplete_tuplets_in_measure(
             continue
         if not any(s.position == pos and s.is_tuplet() for chord in updated for s in chord):
             continue
-        if _is_power_of_two(raw.denominator) and raw <= typical:
+        if (
+            is_power_of_two(raw.denominator)
+            and raw <= typical
+            and not _has_incomplete_tuplet_run(updated, pos)
+        ):
             continue
 
         # Collect timed chord-indices for this position in measure order.
@@ -1150,7 +1154,7 @@ def _fix_incomplete_tuplets_in_measure(
                         updated[ci][si] = updated[ci][si].as_triplet()
                 raw += delta
 
-        if _is_power_of_two(raw.denominator):
+        if is_power_of_two(raw.denominator) and not _has_incomplete_tuplet_run(updated, pos):
             continue
 
         # Step 2: Strip leftover incomplete 3:2 tuplet tails per consecutive tuplet run.

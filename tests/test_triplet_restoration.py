@@ -722,3 +722,127 @@ barline . . . . ."""
             _rhythms(res, "upper")[-13:],
             ["note_4."] + ["note_16"] * 2 + ["note_20"] * 10,
         )
+
+    def test_uniform_triplets_abort_when_same_measure_picked_fails_page_gate(self) -> None:
+        """Uniform triplets built on top of `picked` must abort if any `picked` group in that
+        measure fails the page gate, and its dropped groups must not rescue another measure."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        clean_44 = "\n".join(["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"] * 4 + [BARLINE])
+        # Bar A: beats 1-2 have 3 plain quarter-notes in upper vs half-note in lower ->
+        # `_choose_triplets` picks a single `note_4` triplet (only 1 on page, fails < 3 gate).
+        # With that `picked` applied, beats 3-4 have 6 synchronized plain 8ths in both hands ->
+        # `_choose_uniform_triplets` proposes 2 `note_8` uniform groups (total 3/4 + 2/4? Wait:
+        # beats 1-2 with quarter triplet = 1/2, beats 3-4 = 6 plain 8ths = 3/4 -> cur_len = 5/4 > 1,
+        # target_plain_dur = 3 * 1/4 = 3/4 = 6 eighths -> 2 uniform `note_8` groups).
+        bar_a = "\n".join([
+            "note_4 C5 _ _ _ upper&note_2 C3 _ _ _ lower",
+            "note_4 D5 _ _ _ upper",
+            "note_4 E5 _ _ _ upper",
+            *["note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower"] * 6,
+            BARLINE,
+        ])
+        # Bar B: 1 `note_8` triplet against a quarter + 3 clean quarters.
+        # If Bar A's 2 uniform `note_8` groups were mistakenly kept alive, shown["8"] would be 3
+        # and BOTH Bar A's uniform 8ths AND Bar B's lone 8th triplet would commit!
+        # With dependency-aware fixed-point gating, Bar A drops (note_4 count = 1 < 3),
+        # so shown["8"] drops to 1 < 3 and Bar B stays plain too.
+        bar_b = "\n".join([
+            "note_8 C5 _ _ _ upper&note_4 C3 _ _ _ lower",
+            "note_8 D5 _ _ _ upper",
+            "note_8 E5 _ _ _ upper",
+            *["note_4 G5 _ _ _ upper&note_4 G3 _ _ _ lower"] * 3,
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_44, clean_44, clean_44, bar_a, bar_b))
+        self.assertEqual(
+            _rhythms(res, "upper"),
+            ["note_4"] * 8 + ["note_4"] * 3 + ["note_8"] * 6 + ["note_8"] * 3 + ["note_4"] * 3,
+        )
+        self.assertEqual(
+            _rhythms(res, "lower"),
+            ["note_4"] * 8 + ["note_2"] + ["note_8"] * 6 + ["note_4"] * 4,
+        )
+
+    def test_quintuplets_mixed_values_gate_atomically_and_cascade_counts(self) -> None:
+        """A measure needing two plain quintuplet values commits atomically; rejecting it
+        must remove its surviving-value vote so an isolated quintuplet in another bar fails."""
+        header_34 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature3/4 . . . . ."""
+        # Bar A: beat 1-2 has 5 plain 8ths against a half note (plain value "8", count=1 < 2),
+        # beat 3 has 5 plain 16ths against a quarter note (plain value "16").
+        bar_a = "\n".join([
+            "note_8 C5 _ _ _ upper&note_2 C3 _ _ _ lower",
+            "note_8 D5 _ _ _ upper",
+            "note_8 E5 _ _ _ upper",
+            "note_8 F5 _ _ _ upper",
+            "note_8 G5 _ _ _ upper",
+            "note_16 A5 _ _ _ upper&note_4 G2 _ _ _ lower",
+            "note_16 G5 _ _ _ upper",
+            "note_16 F5 _ _ _ upper",
+            "note_16 E5 _ _ _ upper",
+            "note_16 D5 _ _ _ upper",
+            BARLINE,
+        ])
+        # Bar B: single plain 16th quintuplet + 2 quarters.
+        # Under one-shot counting, plain_counts["16"] == 2 (Bar A + Bar B), so Bar A's 16ths
+        # and/or Bar B's lone 16th quintuplet would falsely commit!
+        bar_b = "\n".join([
+            "note_16 C5 _ _ _ upper&note_4 C3 _ _ _ lower",
+            "note_16 D5 _ _ _ upper",
+            "note_16 E5 _ _ _ upper",
+            "note_16 F5 _ _ _ upper",
+            "note_16 G5 _ _ _ upper",
+            "note_4 A5 _ _ _ upper&note_4 G2 _ _ _ lower",
+            "note_4 B5 _ _ _ upper&note_4 F2 _ _ _ lower",
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_34, bar_a, bar_b))
+        self.assertEqual(
+            _rhythms(res, "upper"),
+            ["note_8"] * 5 + ["note_16"] * 5 + ["note_16"] * 5 + ["note_4"] * 2,
+        )
+
+    def test_fix_incomplete_tuplets_strips_disconnected_runs_with_power_of_two_bar_sum(
+        self,
+    ) -> None:
+        """Disconnected single-note tuplets (3 x 1/12 = 1/4) alongside a real triplet in the
+        same voice (plain > typical) must be stripped per-run while keeping the real triplet."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        clean_44 = "\n".join(["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"] * 4 + [BARLINE])
+        # Upper: real 3-note 8th triplet (1/4) + 3 isolated note_12 separated by note_8s (5/8)
+        # + note_8 (1/8) -> raw = 1 (power-of-two == typical), while plain = 5/4 > typical so
+        # whole-voice stripping leaves it alone and per-run cleanup must strip the 3 isolates.
+        mixed_bar = """note_12 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_12 D5 _ _ _ upper
+note_12 E5 _ _ _ upper
+note_12 F5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_8 G5 _ _ _ upper
+note_12 A5 _ _ _ upper&note_4 E3 _ _ _ lower
+note_8 B5 _ _ _ upper
+note_12 C6 _ _ _ upper&note_4 F3 _ _ _ lower
+note_8 D6 _ _ _ upper
+note_8 E6 _ _ _ upper
+barline . . . . ."""
+        chords = sort_token_chords(_voice(header_44, clean_44, clean_44, mixed_bar))
+        fixed = _fix_over_eager_tuplets(chords)
+        flat = [s for c in fixed for s in c]
+        self.assertEqual(
+            _rhythms(flat, "upper")[-10:],
+            [
+                "note_12",
+                "note_12",
+                "note_12",
+                "note_8",
+                "note_8",
+                "note_8",
+                "note_8",
+                "note_8",
+                "note_8",
+                "note_8",
+            ],
+        )
