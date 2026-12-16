@@ -239,6 +239,7 @@ def process_image(
             selected_staff=config.selected_staff,
             config=transformer_config,
             page_to_input_image=to_input_image,
+            inherited_times=inherited_times,
         )
 
         if not config.read_staff_positions:

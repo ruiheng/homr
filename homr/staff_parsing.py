@@ -9,13 +9,14 @@ from homr import constants
 from homr.debug import Debug
 from homr.image_utils import crop_image_and_return_new_top
 from homr.model import MultiStaff, Staff
-from homr.music_xml.tokens import reconcile_time_signature_tokens
+from homr.music_xml.tokens import TimeSignature, reconcile_time_signature_tokens
 from homr.number_recognition import read_numbers
 from homr.point_mapping import PointMapping, chain, identity, undo_crop, undo_resize
 from homr.simple_logging import eprint
 from homr.staff_dewarping import StaffDewarping, dewarp_staff_image
 from homr.staff_parsing_tromr import parse_staff_tromr
 from homr.staff_regions import StaffRegions
+from homr.staff_tta import refine_anomalous_staffs
 from homr.system_repair import _layout
 from homr.transformer.configs import Config, default_config
 from homr.transformer.vocabulary import EncodedSymbol, remove_duplicated_symbols
@@ -230,18 +231,17 @@ def _get_symbol_center(symbol: EncodedSymbol) -> tuple[float, float] | None:
     return float(center[0]), float(center[1])
 
 
-def parse_staff_image(
+def _recognize_prepared_staff(
     debug: Debug,
     index: int,
-    staff: Staff,
-    image: NDArray,
-    regions: StaffRegions,
+    staff_image: NDArray,
+    transformed_staff: Staff,
+    staff_to_page: PointMapping,
     config: Config,
     page_to_input_image: PointMapping = identity,
+    *,
+    write_debug: bool = True,
 ) -> list[EncodedSymbol]:
-    staff_image, transformed_staff, staff_to_page = prepare_staff_image(
-        debug, index, staff, image, regions=regions
-    )
     eprint("Running TrOmr inference on staff image", index)
     result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
     result = read_numbers(staff_image, result, transformed_staff)
@@ -249,7 +249,7 @@ def parse_staff_image(
         center = _get_symbol_center(symbol)
         if center is not None:
             symbol.image_coordinates = page_to_input_image(staff_to_page(center))
-    if debug.debug:
+    if write_debug and debug.debug:
         result_image = staff_image.copy()
         for i, symbol in enumerate(result):
             center = _get_symbol_center(symbol)
@@ -269,6 +269,29 @@ def parse_staff_image(
 
         debug.write_image_with_fixed_suffix(f"_staff-{index}_output.jpg", result_image)
     return result
+
+
+def parse_staff_image(
+    debug: Debug,
+    index: int,
+    staff: Staff,
+    image: NDArray,
+    regions: StaffRegions,
+    config: Config,
+    page_to_input_image: PointMapping = identity,
+) -> list[EncodedSymbol]:
+    staff_image, transformed_staff, staff_to_page = prepare_staff_image(
+        debug, index, staff, image, regions=regions
+    )
+    return _recognize_prepared_staff(
+        debug,
+        index,
+        staff_image,
+        transformed_staff,
+        staff_to_page,
+        config,
+        page_to_input_image,
+    )
 
 
 def _leading_clef_signature(symbols: list[EncodedSymbol]) -> tuple[str, ...] | None:
@@ -417,6 +440,9 @@ def parse_staffs(
     config: Config,
     selected_staff: int = -1,
     page_to_input_image: PointMapping = identity,
+    inherited_times: list[TimeSignature | None] | None = None,
+    *,
+    enable_tta: bool = True,
 ) -> list[list[EncodedSymbol]]:
     """
     Dewarps each staff and then runs it through an algorithm which extracts
@@ -461,6 +487,27 @@ def parse_staffs(
         else:
             eprint("Staffs are hidden in some systems, parts of the systems:", assigned)
             parts = assigned
+
+    if enable_tta and selected_staff < 0 and raw_results:
+        raw_results = refine_anomalous_staffs(
+            debug,
+            staffs,
+            parts,
+            raw_results,
+            image,
+            regions,
+            lambda idx, _orig_staff, var_img, var_staff, var_to_page: _recognize_prepared_staff(
+                debug,
+                idx,
+                var_img,
+                var_staff,
+                var_to_page,
+                config,
+                page_to_input_image,
+                write_debug=False,
+            ),
+            inherited_times=inherited_times,
+        )
 
     # For simplicity we call every staff in a multi staff a voice,
     # even if it's part of a grand staff.
