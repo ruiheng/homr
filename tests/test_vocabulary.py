@@ -624,3 +624,97 @@ barline . . . . ."""
             self.assertEqual(
                 by_bar[1], ["note_4.", "note_8", "note_8", "note_8", "note_8", "note_8"]
             )
+
+    def test_split_barline_chord_folds_following_barline_and_preserves_repeat_pair(self) -> None:
+        """Splitting a glued barline collapses a redundant following barline, keeping repeat pairs."""
+        note = EncodedSymbol("note_1", "C5", "_", "_", "_", "upper")
+        chord = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        rep_end = EncodedSymbol("repeatEnd", ".", ".", ".", ".", ".")
+        rep_start = EncodedSymbol("repeatStart", ".", ".", ".", ".", ".")
+        header = [EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper")]
+
+        # [note, repeatEnd] followed by [barline] -> single repeatEnd, no empty measure
+        res1 = remove_duplicated_symbols([*header, note, chord, rep_end, bar, note, bar])
+        self.assertEqual(
+            [s.rhythm for s in res1], ["clef_G2", "note_1", "repeatEnd", "note_1", "barline"]
+        )
+
+        # [note, repeatEnd, barline] glued in one chord -> single repeatEnd
+        res2 = remove_duplicated_symbols([*header, note, chord, rep_end, chord, bar, note, bar])
+        self.assertEqual(
+            [s.rhythm for s in res2], ["clef_G2", "note_1", "repeatEnd", "note_1", "barline"]
+        )
+
+        # [note, repeatEnd] followed by [repeatStart] -> both kept (opposite sides of boundary)
+        res3 = remove_duplicated_symbols([*header, note, chord, rep_end, rep_start, note, bar])
+        self.assertEqual(
+            [s.rhythm for s in res3],
+            ["clef_G2", "note_1", "repeatEnd", "repeatStart", "note_1", "barline"],
+        )
+
+    def test_same_measure_non_explicit_time_sig_does_not_clear_explicit_6_8(self) -> None:
+        """A lower-staff `timeSignature/8` in the same measure must not erase `timeSignature6/8`."""
+
+        def sym(rhythm: str, pitch: str, pos: str = "upper") -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", pos)
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        chord = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            chord,
+            EncodedSymbol("clef_F4", "_", "_", "_", "_", "lower"),
+            EncodedSymbol("timeSignature6/8", ".", ".", ".", ".", "."),
+            EncodedSymbol("timeSignature/8", ".", ".", ".", ".", "."),
+        ]
+        m_poison = [
+            sym("note_4.", "F4", "upper"),
+            chord,
+            sym("note_12", "F3", "lower"),
+            sym("note_12", "A3", "lower"),
+            sym("note_12", "C4", "lower"),
+            sym("note_12", "F4", "upper"),
+            chord,
+            sym("note_12", "F3", "lower"),
+            sym("note_12", "G4", "upper"),
+            chord,
+            sym("note_12", "A3", "lower"),
+            sym("note_12", "A4", "upper"),
+            chord,
+            sym("note_12", "C4", "lower"),
+            bar,
+        ]
+        m_clean = [
+            sym("note_4.", "A4", "upper"),
+            chord,
+            sym("note_4.", "F3", "lower"),
+            sym("note_4.", "C5", "upper"),
+            chord,
+            sym("note_4.", "C4", "lower"),
+            bar,
+        ]
+        result = remove_duplicated_symbols(header + m_poison + m_poison + m_poison + m_clean)
+        self.assertNotIn("note_12", [s.rhythm for s in result if s.rhythm.startswith("note")])
+
+    def test_isolated_single_bar_non_explicit_time_sig_falls_back_to_page_median(self) -> None:
+        """A stray `timeSignature/4` isolating 1 corrupted bar must still clean its false tuplets."""
+
+        def sym(rhythm: str, pitch: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        header = [EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper")]
+        m_44 = [sym("note_2", "C5"), sym("note_2", "G5"), bar]
+        m_corrupt = [
+            EncodedSymbol("timeSignature/4", ".", ".", ".", ".", "."),
+            sym("note_4.", "D5"),
+            sym("note_8", "B4"),
+            sym("note_12", "C5"),
+            sym("note_12", "A4"),
+            sym("note_12", "E4"),
+            sym("note_12", "F4"),
+            bar,
+        ]
+        result = remove_duplicated_symbols(header + m_44 + m_44 + m_44 + m_corrupt)
+        self.assertNotIn("note_12", [s.rhythm for s in result if s.rhythm.startswith("note")])

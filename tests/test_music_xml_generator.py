@@ -23,7 +23,7 @@ from homr.music_xml_generator import (
     generate_xml,
     last_time_signatures,
 )
-from homr.transformer.vocabulary import MULTIREST, EncodedSymbol
+from homr.transformer.vocabulary import MULTIREST, EncodedSymbol, remove_duplicated_symbols
 from tests.music_xml_model import apply, read_part
 from training.omr_datasets.music_xml_parser import music_xml_string_to_tokens
 from training.transformer.training_vocabulary import (
@@ -2218,3 +2218,84 @@ barline . . . . ."""
         reconciled = reconcile_time_signature_tokens(mixed)
         ts_rhythms = [s.rhythm for s in reconciled if s.rhythm.startswith("timeSignature")]
         self.assertEqual(ts_rhythms, ["timeSignature/4", "timeSignatureC"])
+
+    def test_remove_duplicated_symbols_then_generate_xml_folds_split_barlines(self) -> None:
+        """Full cleanup->XML pipeline folds split barlines and never duplicates <bar-style>."""
+        # 1. [note, repeatEnd] followed by [barline] -> 2 measures, 1 backward repeat
+        rep_bar = """clef_G2 _ _ _ _ upper
+timeSignature4/4 . . . . .
+note_1 C5 _ _ _ upper&repeatEnd . . . . .
+barline . . . . .
+note_1 D5 _ _ _ upper
+barline . . . . ."""
+        cleaned1 = remove_duplicated_symbols(read_token_lines(rep_bar.splitlines()))
+        xml1 = generate_xml(XmlGeneratorArguments(), [cleaned1], "")
+        m1_list = xml1.findall("part/measure")
+        self.assertEqual(len(m1_list), 2)
+        self.assertEqual([r.get("direction") for r in m1_list[0].iter("repeat")], ["backward"])
+
+        # 2. [note, doublebarline] followed by [bolddoublebarline] -> single heavy-heavy bar-style
+        dbl_bold = """clef_G2 _ _ _ _ upper
+timeSignature4/4 . . . . .
+note_1 C5 _ _ _ upper&doublebarline . . . . .
+bolddoublebarline . . . . .
+note_1 D5 _ _ _ upper
+barline . . . . ."""
+        cleaned2 = remove_duplicated_symbols(read_token_lines(dbl_bold.splitlines()))
+        xml2 = generate_xml(XmlGeneratorArguments(), [cleaned2], "")
+        m2_list = xml2.findall("part/measure")
+        self.assertEqual(len(m2_list), 2)
+        self.assertEqual([b.text for b in m2_list[0].iter("bar-style")], ["heavy-heavy"])
+
+        # 3. [note, repeatEnd] followed by [repeatStart] -> preserves both directions
+        rep_pair = """clef_G2 _ _ _ _ upper
+timeSignature4/4 . . . . .
+note_1 C5 _ _ _ upper&repeatEnd . . . . .
+repeatStart . . . . .
+note_1 D5 _ _ _ upper
+barline . . . . ."""
+        cleaned3 = remove_duplicated_symbols(read_token_lines(rep_pair.splitlines()))
+        xml3 = generate_xml(XmlGeneratorArguments(), [cleaned3], "")
+        m3_list = xml3.findall("part/measure")
+        self.assertEqual(len(m3_list), 2)
+        self.assertEqual([r.get("direction") for r in m3_list[0].iter("repeat")], ["backward"])
+        self.assertEqual([r.get("direction") for r in m3_list[1].iter("repeat")], ["forward"])
+
+        # 4. Standalone consecutive doublebarline + bolddoublebarline -> single heavy-heavy style
+        standalone = """clef_G2 _ _ _ _ upper
+timeSignature4/4 . . . . .
+note_1 C5 _ _ _ upper
+doublebarline . . . . .
+bolddoublebarline . . . . .
+note_1 D5 _ _ _ upper
+barline . . . . ."""
+        xml4 = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(standalone.splitlines())], ""
+        )
+        m4_list = xml4.findall("part/measure")
+        self.assertEqual(len(m4_list), 2)
+        self.assertEqual([b.text for b in m4_list[0].iter("bar-style")], ["heavy-heavy"])
+
+    def test_measure_target_lengths_consolidates_same_measure_time_signatures(self) -> None:
+        """Multiple timeSignature groups/symbols in one measure keep the explicit length."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature6/8 . . . . .
+timeSignature/8 . . . . .
+note_4. C5 _ _ _ upper&note_4. C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 G2 _ _ _ lower
+barline . . . . ."""
+        groups = [SymbolChord([t]) for t in read_token_lines(score.splitlines())]
+        measures = _split_measures(groups)
+        # Bar notes sum to 5/8, but explicit 6/8 must survive the sibling timeSignature/8
+        self.assertEqual(_measure_target_lengths(measures, inherited_length=None), [Fraction(3, 4)])
+
+        # Mixed single chord [timeSignature/8, timeSignature6/8] also yields 6/8 in MusicXML
+        mixed_chord = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature/8 . . . . .&timeSignature6/8 . . . . .
+note_4. C5 _ _ _ upper&note_4. C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 G2 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(
+            XmlGeneratorArguments(), [read_token_lines(mixed_chord.splitlines())], ""
+        )
+        self.assertEqual(_times(xml), [("6", "8")])

@@ -22,6 +22,7 @@ from homr.transformer.vocabulary import (
     OCTAVE_SHIFT_STOP,
     EncodedSymbol,
     empty,
+    explicit_time_signature_length,
     is_lower_position,
     nonote,
     octaves_of_clef,
@@ -196,7 +197,14 @@ class PartBuilder:
     def on_time(self, group: SymbolChord, _: int) -> None:
         self.nominator = self.nominators[min(self.time_signature_no, len(self.nominators) - 1)]
         self.time_signature_no += 1
-        self.beats, denominator = time_signature_of(group.symbols[0].rhythm, self.nominator)
+        ts_sym = next(
+            (s for s in group.symbols if explicit_time_signature_length(s.rhythm) is not None),
+            next(
+                (s for s in group.symbols if "/" in s.rhythm),
+                group.symbols[0],
+            ),
+        )
+        self.beats, denominator = time_signature_of(ts_sym.rhythm, self.nominator)
         self.nominator = Fraction(self.beats, denominator)
         self.measure.items.append(m.Time(str(self.beats), str(denominator), self.time))
 
@@ -485,6 +493,12 @@ def _add_signs(barline: m.Barline, signs: list[m.Repeat] | list[m.BarStyle]) -> 
         if isinstance(sign, m.Repeat) and any(isinstance(c, m.Repeat) for c in barline.children):
             eprint("barline already has a repeat")
             continue
+        if isinstance(sign, m.BarStyle):
+            existing = next((c for c in barline.children if isinstance(c, m.BarStyle)), None)
+            if existing is not None:
+                if "heavy" in sign.style and "heavy" not in existing.style:
+                    existing.style = sign.style
+                continue
         barline.children.append(m.Repeat(sign.direction) if isinstance(sign, m.Repeat) else sign)
 
 

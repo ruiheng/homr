@@ -13,7 +13,11 @@ import numpy as np
 from homr.transformer.vocabulary import (
     EncodedSymbol,
     explicit_time_signature_length,
+    is_barline_or_repeat,
+    segment_measures_by_time_signature,
     sort_token_chords,
+    split_mixed_chord_tokens,
+    split_mixed_token_chords,
 )
 
 TimeSignature = tuple[str, str]
@@ -45,7 +49,7 @@ class SymbolChord:
         return self.symbols[0].rhythm if self.symbols else ""
 
     def is_barline(self) -> bool:
-        return "barline" in self.rhythm or "repeat" in self.rhythm
+        return bool(self.symbols) and is_barline_or_repeat(self.symbols[0])
 
     def is_notes(self) -> bool:
         return bool(self.symbols) and is_timed(self.symbols[0]) and not self.is_multi_rest()
@@ -140,42 +144,35 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
         return symbols
     groups = split_mixed_chords([SymbolChord(s) for s in sort_token_chords(symbols)])
     measures = _split_measures(groups)
+    segs = segment_measures_by_time_signature([[g.symbols for g in m] for m in measures])
     # Collect segments keyed by their leading explicit timeSignature symbol(s).
     segments: list[tuple[list[EncodedSymbol], Fraction, list[Fraction]]] = []
     cur_ts: list[EncodedSymbol] = []
     cur_exp: Fraction | None = None
     cur_lens: list[Fraction] = []
+    cur_seg_id: int | None = None
 
     def flush() -> None:
         if cur_ts and cur_exp is not None and cur_lens:
             segments.append((cur_ts, cur_exp, cur_lens))
 
-    for measure in measures:
-        for group in measure:
-            if group.rhythm.startswith("timeSignature"):
-                ts_in_group = [s for s in group.symbols if s.rhythm.startswith("timeSignature")]
-                new_exp = next(
-                    (
-                        exp
-                        for s in ts_in_group
-                        if (exp := explicit_time_signature_length(s.rhythm)) is not None
-                    ),
-                    None,
-                )
-                if not cur_lens:
-                    if new_exp is None:
-                        if cur_exp is None:
-                            cur_ts = ts_in_group
-                    elif cur_exp == new_exp:
-                        cur_ts.extend(ts_in_group)
-                    else:
-                        cur_ts = ts_in_group
-                        cur_exp = new_exp
+    for measure, seg in zip(measures, segs, strict=True):
+        if seg.segment_id != cur_seg_id:
+            if not cur_lens and seg.time_signatures:
+                if seg.explicit_length is None:
+                    if cur_exp is None:
+                        cur_ts = list(seg.time_signatures)
+                elif cur_exp == seg.explicit_length:
+                    cur_ts.extend(seg.time_signatures)
                 else:
-                    flush()
-                    cur_ts = ts_in_group
-                    cur_exp = new_exp
-                    cur_lens = []
+                    cur_ts = list(seg.time_signatures)
+                    cur_exp = seg.explicit_length
+            else:
+                flush()
+                cur_ts = list(seg.time_signatures)
+                cur_exp = seg.explicit_length
+                cur_lens = []
+            cur_seg_id = seg.segment_id
         length_val = _measure_consensus_length(measure)
         if length_val > 0:
             cur_lens.append(length_val)
@@ -244,26 +241,12 @@ def _measure_target_lengths(
     consensus voice length of each time-signature segment.
     """
     pure_lengths = [_measure_consensus_length(m) for m in measures]
-    explicit: list[Fraction | None] = []
-    segment_ids: list[int] = []
-    segment_lengths: list[list[Fraction]] = [[]]
-    current_explicit: Fraction | None = None
-    saw_time_sig = False
-    starts_with_time_sig = False
-    for idx, (measure, pure_len) in enumerate(zip(measures, pure_lengths, strict=True)):
-        for group in measure:
-            if group.rhythm.startswith("timeSignature"):
-                if saw_time_sig or idx > 0:
-                    segment_lengths.append([])
-                else:
-                    starts_with_time_sig = True
-                saw_time_sig = True
-                current_explicit = explicit_time_signature_length(group.rhythm)
-        explicit.append(current_explicit)
-        seg_id = len(segment_lengths) - 1
-        segment_ids.append(seg_id)
+    segs = segment_measures_by_time_signature([[g.symbols for g in m] for m in measures])
+    starts_with_time_sig = bool(segs and segs[0].time_signatures)
+    segment_lengths: dict[int, list[Fraction]] = defaultdict(list)
+    for pure_len, seg in zip(pure_lengths, segs, strict=True):
         if pure_len > 0:
-            segment_lengths[seg_id].append(pure_len)
+            segment_lengths[seg.segment_id].append(pure_len)
 
     all_nonempty = [d for d in pure_lengths if d > 0]
     fallback = (
@@ -271,23 +254,24 @@ def _measure_target_lengths(
         if inherited_length is not None and inherited_length > 0
         else (sorted(all_nonempty)[len(all_nonempty) // 2] if all_nonempty else Fraction(0))
     )
-    segment_medians: list[Fraction] = []
-    for seg_id, lengths in enumerate(segment_lengths):
+    segment_medians: dict[int, Fraction] = {}
+    for seg_id in {seg.segment_id for seg in segs}:
+        lengths = segment_lengths.get(seg_id, [])
         if (
             seg_id == 0
             and not starts_with_time_sig
             and inherited_length is not None
             and inherited_length > 0
         ):
-            segment_medians.append(inherited_length)
+            segment_medians[seg_id] = inherited_length
         elif lengths:
-            segment_medians.append(sorted(lengths)[len(lengths) // 2])
+            segment_medians[seg_id] = sorted(lengths)[len(lengths) // 2]
         else:
-            segment_medians.append(fallback)
+            segment_medians[seg_id] = fallback
 
     return [
-        exp if exp is not None else segment_medians[seg_id]
-        for exp, seg_id in zip(explicit, segment_ids, strict=True)
+        seg.explicit_length if seg.explicit_length is not None else segment_medians[seg.segment_id]
+        for seg in segs
     ]
 
 
@@ -369,45 +353,12 @@ def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> li
     return output
 
 
-_BEFORE_NOTES_ORDER = ["clef", "keySignature", "timeSignature"]
-
-
 def _split_mixed_chord(symbols: list[EncodedSymbol]) -> list[list[EncodedSymbol]]:
-    """
-    The transformer sometimes joins a clef, key, time signature or barline to a chord
-    of notes, e.g. a clef change in one staff on the beat where the other staff plays.
-    Split it: clefs, keys and time signatures go before the notes (in the order they
-    have at the start of a line), barlines and repeats after them.
-    """
-    notes = [s for s in symbols if is_timed(s)]
-    if not notes or len(notes) == len(symbols):
-        return [symbols]
-    others = [s for s in symbols if not is_timed(s)]
-    after = [s for s in others if "barline" in s.rhythm or "repeat" in s.rhythm]
-    before: dict[str, list[EncodedSymbol]] = defaultdict(list)
-    for s in others:
-        if s not in after:
-            before[s.rhythm.split("_")[0].split("/")[0]].append(s)
-    rank = {kind: i for i, kind in enumerate(_BEFORE_NOTES_ORDER)}
-    ordered = sorted(before, key=lambda kind: rank.get(kind, len(rank)))
-    return [*(before[kind] for kind in ordered), notes, *([s] for s in after)]
+    return split_mixed_chord_tokens(symbols)
 
 
 def split_mixed_chords(groups: list[SymbolChord]) -> list[SymbolChord]:
-    result: list[SymbolChord] = []
-    split_barline = False
-    for group in groups:
-        parts = _split_mixed_chord(group.symbols)
-        if split_barline and group.is_barline() and len(parts) == 1:
-            # The barline split off the previous chord and this one are the same barline:
-            # keep one, preferring a repeat or double barline over a plain barline.
-            if group.rhythm == "barline" and result[-1].rhythm != "barline":
-                split_barline = False
-                continue
-            result.pop()
-        result.extend(SymbolChord(part) for part in parts)
-        split_barline = len(parts) > 1 and result[-1].is_barline()
-    return result
+    return [SymbolChord(part) for part in split_mixed_token_chords([g.symbols for g in groups])]
 
 
 def division_and_measure_lengths(

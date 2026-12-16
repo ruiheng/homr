@@ -293,3 +293,16 @@ note_8 F5 _ _ _ upper&barline . . . . ."""
         self.assertEqual(len(measures[0]), 4)
         self.assertEqual(len(measures[1]), 4)
         self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])
+
+    def test_same_measure_non_explicit_time_sig_preserves_explicit_expected_length(self) -> None:
+        """A second non-explicit timeSignature chord in the same measure must not clear 6/8."""
+        header = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature6/8 . . . . .
+timeSignature/8 . . . . ."""
+        bar_68 = """note_4. C5 _ _ _ upper&note_4. C3 _ _ _ lower
+note_4. D5 _ _ _ upper&note_4. G2 _ _ _ lower
+barline . . . . ."""
+        voice = _voice(header, bar_68, bar_68)
+        measures = _split_into_measures(voice)
+        expected = _expected_measure_lengths(voice, measures)
+        self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])

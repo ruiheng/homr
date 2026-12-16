@@ -2,6 +2,9 @@ import copy
 import itertools
 import random
 import re
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Iterable
 
@@ -719,23 +722,79 @@ def _flatten_chords(chords: list[list[EncodedSymbol]]) -> list[EncodedSymbol]:
     return result
 
 
-def _is_barline_or_repeat(symbol: EncodedSymbol) -> bool:
+_BEFORE_NOTES_ORDER = ["clef", "keySignature", "timeSignature"]
+_BARLINE_PRIORITY = {
+    "barline": 0,
+    "doublebarline": 1,
+    "bolddoublebarline": 2,
+    "repeatStart": 3,
+    "repeatEnd": 3,
+    "repeatEndStart": 4,
+}
+
+
+def is_barline_or_repeat(symbol: EncodedSymbol) -> bool:
     return "barline" in symbol.rhythm or "repeat" in symbol.rhythm
 
 
-def _split_barline_chords(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
-    """Separate barline/repeat tokens that a stray `chord` glued onto notes or rests."""
-    result: list[list[EncodedSymbol]] = []
-    for chord in chords:
-        has_timed = any(s.rhythm.startswith(("note", "rest")) for s in chord)
-        barlines = [s for s in chord if _is_barline_or_repeat(s)]
-        if has_timed and barlines:
-            others = [s for s in chord if not _is_barline_or_repeat(s)]
-            if others:
-                result.append(others)
-            result.extend([b] for b in barlines)
+def _merge_split_barlines(prev: EncodedSymbol, curr: EncodedSymbol) -> list[EncodedSymbol]:
+    """Fold two barlines from a split mixed chord when they mark the same barline boundary.
+
+    A closing mark (`repeatEnd`, `doublebarline`, `bolddoublebarline`) followed by `repeatStart`
+    acts on opposite sides of the boundary (closing measure N, opening measure N+1) and both are
+    preserved. Otherwise keep the more specific token.
+    """
+    if curr.rhythm == "repeatStart" and prev.rhythm not in ("barline", "repeatStart"):
+        return [prev, curr]
+    prev_rank = _BARLINE_PRIORITY.get(prev.rhythm, 1)
+    curr_rank = _BARLINE_PRIORITY.get(curr.rhythm, 1)
+    return [prev] if prev_rank > curr_rank else [curr]
+
+
+def split_mixed_chord_tokens(symbols: list[EncodedSymbol]) -> list[list[EncodedSymbol]]:
+    """
+    The transformer sometimes joins a clef, key, time signature or barline to a chord
+    of notes, e.g. a clef change in one staff on the beat where the other staff plays.
+    Split it: clefs, keys and time signatures go before the notes (in the order they
+    have at the start of a line), barlines and repeats after them.
+    """
+    notes = [s for s in symbols if s.rhythm.startswith(("note", "rest"))]
+    if not notes or len(notes) == len(symbols):
+        return [symbols]
+    others = [s for s in symbols if not s.rhythm.startswith(("note", "rest"))]
+    after: list[EncodedSymbol] = []
+    before: dict[str, list[EncodedSymbol]] = defaultdict(list)
+    for s in others:
+        if is_barline_or_repeat(s):
+            if after:
+                after[-1:] = _merge_split_barlines(after[-1], s)
+            else:
+                after.append(s)
         else:
-            result.append(chord)
+            before[s.rhythm.split("_")[0].split("/")[0]].append(s)
+    rank = {kind: i for i, kind in enumerate(_BEFORE_NOTES_ORDER)}
+    ordered = sorted(before, key=lambda kind: rank.get(kind, len(rank)))
+    return [*(before[kind] for kind in ordered), notes, *([s] for s in after)]
+
+
+def split_mixed_token_chords(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
+    """Split mixed chords and collapse a split-off barline with an immediately following barline."""
+    result: list[list[EncodedSymbol]] = []
+    split_barline = False
+    for chord in chords:
+        parts = split_mixed_chord_tokens(chord)
+        if (
+            split_barline
+            and len(parts) == 1
+            and len(parts[0]) == 1
+            and is_barline_or_repeat(parts[0][0])
+        ):
+            merged = _merge_split_barlines(result[-1][0], parts[0][0])
+            result[-1:] = [[b] for b in merged]
+            split_barline = False
+            continue
+        result.extend(parts)
+        split_barline = len(parts) > 1 and bool(result[-1]) and is_barline_or_repeat(result[-1][0])
     return result
 
 
@@ -744,7 +803,7 @@ def _group_into_measures(chords: list[list[EncodedSymbol]]) -> list[list[list[En
     current_measure = []
     for chord in chords:
         current_measure.append(chord)
-        if any(_is_barline_or_repeat(s) for s in chord):
+        if any(is_barline_or_repeat(s) for s in chord):
             measures.append(current_measure)
             current_measure = []
     if len(current_measure) > 0:
@@ -792,30 +851,33 @@ def _get_typical_duration_of_measures(measures: list[list[list[EncodedSymbol]]])
     return sorted(durations)[len(durations) // 2]
 
 
-def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) -> list[Fraction]:
-    """
-    Compute the expected bar length per measure segmented by timeSignature tokens.
+@dataclass(frozen=True)
+class MeasureTimeSegment:
+    segment_id: int
+    explicit_length: Fraction | None
+    time_signatures: tuple[EncodedSymbol, ...]
 
-    Uses the segment's raw median by default, but trusts an explicit `timeSignatureN/D`
-    when over-eager tuplets shrink the segment's raw median below `exp` while the
-    tuplet-stripped (plain) median matches `exp` exactly (e.g. compound 6/8 pages
-    where >50% of bars have false 3:2 triplets).
+
+def segment_measures_by_time_signature(
+    measures: Sequence[Sequence[Sequence[EncodedSymbol]]],
+) -> list[MeasureTimeSegment]:
+    """Assign each measure a time-signature segment ID and resolved explicit length.
+
+    Consolidates all `timeSignature` tokens within a measure so a sibling non-explicit
+    token (e.g. lower-staff `timeSignature/8` alongside upper-staff `timeSignature6/8`)
+    never clears an explicit length or opens a spurious empty segment.
     """
-    explicit: list[Fraction | None] = []
-    segment_ids: list[int] = []
-    seg_raw: list[list[Fraction]] = [[]]
-    seg_plain: list[list[Fraction]] = [[]]
+    result: list[MeasureTimeSegment] = []
+    segment_id = 0
     current_explicit: Fraction | None = None
     saw_time_sig = False
-
     for idx, measure in enumerate(measures):
-        for chord in measure:
-            ts_syms = [s for s in chord if s.rhythm.startswith("timeSignature")]
-            if not ts_syms:
-                continue
+        ts_syms = tuple(
+            s for chord in measure for s in chord if s.rhythm.startswith("timeSignature")
+        )
+        if ts_syms:
             if saw_time_sig or idx > 0:
-                seg_raw.append([])
-                seg_plain.append([])
+                segment_id += 1
             saw_time_sig = True
             current_explicit = next(
                 (
@@ -825,30 +887,48 @@ def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) ->
                 ),
                 None,
             )
-        seg_id = len(seg_raw) - 1
-        explicit.append(current_explicit)
-        segment_ids.append(seg_id)
+        result.append(MeasureTimeSegment(segment_id, current_explicit, ts_syms))
+    return result
+
+
+def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) -> list[Fraction]:
+    """
+    Compute the expected bar length per measure segmented by timeSignature tokens.
+
+    Uses the segment's raw median by default (falling back to the page median when a
+    segment has fewer than 2 non-empty measures), but trusts an explicit `timeSignatureN/D`
+    when over-eager tuplets shrink the segment's raw median below `exp` while the
+    tuplet-stripped (plain) median matches `exp` exactly (e.g. compound 6/8 pages
+    where >50% of bars have false 3:2 triplets).
+    """
+    segs = segment_measures_by_time_signature(measures)
+    seg_raw: dict[int, list[Fraction]] = defaultdict(list)
+    seg_plain: dict[int, list[Fraction]] = defaultdict(list)
+    for measure, seg in zip(measures, segs, strict=True):
         raw_d = _get_duration_of_measure(measure, strip_tuplets=False)
         plain_d = _get_duration_of_measure(measure, strip_tuplets=True)
         if raw_d > 0:
-            seg_raw[seg_id].append(raw_d)
+            seg_raw[seg.segment_id].append(raw_d)
         if plain_d > 0:
-            seg_plain[seg_id].append(plain_d)
+            seg_plain[seg.segment_id].append(plain_d)
 
     fallback = _get_typical_duration_of_measures(measures)
-    seg_targets: list[tuple[Fraction, Fraction]] = []
-    for raw_lens, plain_lens in zip(seg_raw, seg_plain, strict=True):
-        raw_med = sorted(raw_lens)[len(raw_lens) // 2] if raw_lens else fallback
-        plain_med = sorted(plain_lens)[len(plain_lens) // 2] if plain_lens else raw_med
-        seg_targets.append((raw_med, plain_med))
-
     targets: list[Fraction] = []
-    for exp, seg_id in zip(explicit, segment_ids, strict=True):
-        raw_med, plain_med = seg_targets[seg_id]
-        if exp is not None and (raw_med == exp or (raw_med < exp and plain_med == exp)):
+    for seg in segs:
+        raw_lens = seg_raw.get(seg.segment_id, [])
+        plain_lens = seg_plain.get(seg.segment_id, [])
+        seg_raw_med = sorted(raw_lens)[len(raw_lens) // 2] if raw_lens else fallback
+        seg_plain_med = sorted(plain_lens)[len(plain_lens) // 2] if plain_lens else seg_raw_med
+        untrusted_med = seg_raw_med if len(raw_lens) >= 2 else fallback
+        exp = seg.explicit_length
+        if (
+            exp is not None
+            and raw_lens
+            and (seg_raw_med == exp or (seg_raw_med < exp and seg_plain_med == exp))
+        ):
             targets.append(exp)
         else:
-            targets.append(raw_med)
+            targets.append(untrusted_med)
     return targets
 
 
@@ -1091,7 +1171,7 @@ def _only_keep_lower_staff_if_there_is_a_clef(
 def remove_duplicated_symbols(
     symbols: list[EncodedSymbol], cleanup_tuplets: bool = True
 ) -> list[EncodedSymbol]:
-    chords = _split_barline_chords(_group_into_chords(symbols))
+    chords = split_mixed_token_chords(_group_into_chords(symbols))
     if cleanup_tuplets:
         chords = _fix_over_eager_tuplets(chords)
         chords = _only_keep_lower_staff_if_there_is_a_clef(chords)

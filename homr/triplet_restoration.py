@@ -24,7 +24,8 @@ from fractions import Fraction
 
 from homr.transformer.vocabulary import (
     EncodedSymbol,
-    explicit_time_signature_length,
+    is_barline_or_repeat,
+    segment_measures_by_time_signature,
     sort_token_chords,
 )
 
@@ -57,20 +58,30 @@ def _as_triplet(symbol: EncodedSymbol) -> EncodedSymbol:
     return symbol.as_triplet() if _PLAIN.match(symbol.rhythm) else symbol
 
 
-def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
-    index_of = {id(symbol): i for i, symbol in enumerate(symbols)}
-    measures: list[Measure] = [[]]
+def _split_into_chord_measures(symbols: list[EncodedSymbol]) -> list[list[list[EncodedSymbol]]]:
+    measures: list[list[list[EncodedSymbol]]] = [[]]
     for chord in sort_token_chords(symbols):
-        timed = [
-            (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
-            for symbol in chord
-            if symbol.rhythm.startswith(("note", "rest")) and not symbol.rhythm.endswith("m")
-        ]
-        if timed:
-            measures[-1].append(timed)
-        if any("barline" in symbol.rhythm or "repeat" in symbol.rhythm for symbol in chord):
+        measures[-1].append(chord)
+        if any(is_barline_or_repeat(symbol) for symbol in chord):
             measures.append([])
     return measures
+
+
+def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
+    index_of = {id(symbol): i for i, symbol in enumerate(symbols)}
+    result: list[Measure] = []
+    for chord_measure in _split_into_chord_measures(symbols):
+        notes: Measure = []
+        for chord in chord_measure:
+            timed = [
+                (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
+                for symbol in chord
+                if symbol.rhythm.startswith(("note", "rest")) and not symbol.rhythm.endswith("m")
+            ]
+            if timed:
+                notes.append(timed)
+        result.append(notes)
+    return result
 
 
 def _play(
@@ -236,41 +247,14 @@ def _expected_measure_lengths(
     `timeSignatureN/D` or at least two break-free reference measures in the same
     time-signature segment.
     """
-    explicit: list[Fraction | None] = []
-    segment_ids: list[int] = []
-    current_explicit: Fraction | None = None
-    current_seg = 0
-    saw_time_sig = False
-    measure_idx = 0
-    for chord in sort_token_chords(symbols):
-        ts_syms = [s for s in chord if s.rhythm.startswith("timeSignature")]
-        if ts_syms:
-            if saw_time_sig or measure_idx > 0:
-                current_seg += 1
-            saw_time_sig = True
-            current_explicit = next(
-                (
-                    val
-                    for s in ts_syms
-                    if (val := explicit_time_signature_length(s.rhythm)) is not None
-                ),
-                None,
-            )
-        if any("barline" in s.rhythm or "repeat" in s.rhythm for s in chord):
-            explicit.append(current_explicit)
-            segment_ids.append(current_seg)
-            measure_idx += 1
-    while len(explicit) < len(measures):
-        explicit.append(current_explicit)
-        segment_ids.append(current_seg)
-
+    segs = segment_measures_by_time_signature(_split_into_chord_measures(symbols))
     segment_clean: dict[int, list[Fraction]] = {}
-    for measure, seg_id in zip(measures, segment_ids[: len(measures)], strict=True):
+    for measure, seg in zip(measures, segs, strict=True):
         if not measure or _count_breaks(measure)[0] != 0:
             continue
         length = max(_voice_durations(measure).values(), default=Fraction(0))
         if 0 < length <= _MAX_MEASURE_LENGTH:
-            segment_clean.setdefault(seg_id, []).append(length)
+            segment_clean.setdefault(seg.segment_id, []).append(length)
 
     segment_medians: dict[int, Fraction | None] = {
         seg_id: sorted(lens)[len(lens) // 2] if len(lens) >= 2 else None
@@ -278,8 +262,12 @@ def _expected_measure_lengths(
     }
 
     return [
-        exp if exp is not None else segment_medians.get(seg_id)
-        for exp, seg_id in zip(explicit[: len(measures)], segment_ids[: len(measures)], strict=True)
+        (
+            seg.explicit_length
+            if seg.explicit_length is not None
+            else segment_medians.get(seg.segment_id)
+        )
+        for seg in segs
     ]
 
 
