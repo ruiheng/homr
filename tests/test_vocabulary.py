@@ -511,3 +511,116 @@ barline . . . . ."""
                 by_bar[-1].append(s.rhythm)
         self.assertEqual(by_bar[1], ["note_24"] * 12)
         self.assertEqual(by_bar[2], ["note_24"] * 12)
+
+    def test_explicit_time_signature_overrides_poisoned_raw_median_in_6_8(self) -> None:
+        """Majority false triplets in 6/8 poison raw median to 5/8; explicit 6/8 recovers them."""
+
+        def sym(rhythm: str, pitch: str, pos: str = "upper") -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", pos)
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        chord = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            chord,
+            EncodedSymbol("clef_F4", "_", "_", "_", "_", "lower"),
+            EncodedSymbol("timeSignature6/8", ".", ".", ".", ".", "."),
+        ]
+        # 3 out of 4 bars have false note_12 in upper (5/8) and lower (1/2) -> raw median = 5/8,
+        # while plain (tuplet-stripped) median = 3/4 == explicit 6/8.
+        m_poison = [
+            sym("note_4.", "F4", "upper"),
+            chord,
+            sym("note_12", "F3", "lower"),
+            sym("note_12", "A3", "lower"),
+            sym("note_12", "C4", "lower"),
+            sym("note_12", "F4", "upper"),
+            chord,
+            sym("note_12", "F3", "lower"),
+            sym("note_12", "G4", "upper"),
+            chord,
+            sym("note_12", "A3", "lower"),
+            sym("note_12", "A4", "upper"),
+            chord,
+            sym("note_12", "C4", "lower"),
+            bar,
+        ]
+        m_clean = [
+            sym("note_4.", "A4", "upper"),
+            chord,
+            sym("note_4.", "F3", "lower"),
+            sym("note_4.", "C5", "upper"),
+            chord,
+            sym("note_4.", "C4", "lower"),
+            bar,
+        ]
+        result = remove_duplicated_symbols(header + m_poison + m_poison + m_poison + m_clean)
+        note_rhythms = [s.rhythm for s in result if s.rhythm.startswith("note")]
+        self.assertNotIn("note_12", note_rhythms)
+
+    def test_bogus_explicit_time_signature_does_not_strip_real_triplets(self) -> None:
+        """A misread 5/4 time signature on a 4/4 page (plain median 1 != 5/4) must not strip triplets."""
+
+        def sym(rhythm: str, pitch: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            EncodedSymbol("timeSignature5/4", ".", ".", ".", ".", "."),
+        ]
+        m_44 = [
+            sym("note_4", "C5"),
+            sym("note_4", "D5"),
+            sym("note_4", "E5"),
+            sym("note_4", "F5"),
+            bar,
+        ]
+        m_trip = [
+            sym("note_4", "C5"),
+            sym("note_4", "D5"),
+            sym("note_4", "E5"),
+            sym("note_12", "F5"),
+            sym("note_12", "G5"),
+            sym("note_12", "A5"),
+            bar,
+        ]
+        result = remove_duplicated_symbols(header + m_44 + m_44 + m_trip + m_44)
+        self.assertEqual([s.rhythm for s in result if s.rhythm == "note_12"], ["note_12"] * 3)
+
+    def test_barline_glued_in_note_chord_still_splits_measure(self) -> None:
+        """A stray chord gluing note + barline must split cleanly so each bar cleans independently."""
+
+        def sym(rhythm: str, pitch: str) -> EncodedSymbol:
+            return EncodedSymbol(rhythm, pitch, "_", "_", "_", "upper")
+
+        bar = EncodedSymbol("barline", ".", ".", ".", ".", ".")
+        chord = EncodedSymbol("chord", ".", ".", ".", ".", ".")
+        header = [
+            EncodedSymbol("clef_G2", "_", "_", "_", "_", "upper"),
+            EncodedSymbol("timeSignature4/4", ".", ".", ".", ".", "."),
+        ]
+        m_44 = [sym("note_2", "C5"), sym("note_2", "G5"), bar]
+        # m16 pattern: note_4. + note_8 + 4x note_12 glued with chord+barline (raw 5/6, plain 1)
+        for glued_tail in (
+            [sym("note_12", "F4"), chord, bar],
+            [bar, chord, sym("note_12", "F4")],
+        ):
+            m16 = [
+                sym("note_4.", "D5"),
+                sym("note_8", "B4"),
+                sym("note_12", "C5"),
+                sym("note_12", "A4"),
+                sym("note_12", "E4"),
+                *glued_tail,
+            ]
+            result = remove_duplicated_symbols(header + m_44 + m16 + m_44)
+            by_bar: list[list[str]] = [[]]
+            for s in result:
+                if s.rhythm == "barline":
+                    by_bar.append([])
+                elif s.rhythm.startswith("note"):
+                    by_bar[-1].append(s.rhythm)
+            self.assertEqual(
+                by_bar[1], ["note_4.", "note_8", "note_8", "note_8", "note_8", "note_8"]
+            )

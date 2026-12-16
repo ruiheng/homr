@@ -61,15 +61,15 @@ def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
     index_of = {id(symbol): i for i, symbol in enumerate(symbols)}
     measures: list[Measure] = [[]]
     for chord in sort_token_chords(symbols):
-        rhythm = chord[0].rhythm
-        if "barline" in rhythm or "repeat" in rhythm:
+        timed = [
+            (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
+            for symbol in chord
+            if symbol.rhythm.startswith(("note", "rest")) and not symbol.rhythm.endswith("m")
+        ]
+        if timed:
+            measures[-1].append(timed)
+        if any("barline" in symbol.rhythm or "repeat" in symbol.rhythm for symbol in chord):
             measures.append([])
-        elif rhythm.startswith(("note", "rest")) and not rhythm.endswith("m"):
-            measures[-1].append([
-                (symbol.position, symbol.get_duration().fraction, index_of[id(symbol)])
-                for symbol in chord
-                if symbol.rhythm.startswith(("note", "rest"))
-            ])
     return measures
 
 
@@ -243,16 +243,23 @@ def _expected_measure_lengths(
     saw_time_sig = False
     measure_idx = 0
     for chord in sort_token_chords(symbols):
-        rhythm = chord[0].rhythm
-        if "barline" in rhythm or "repeat" in rhythm:
-            explicit.append(current_explicit)
-            segment_ids.append(current_seg)
-            measure_idx += 1
-        elif rhythm.startswith("timeSignature"):
+        ts_syms = [s for s in chord if s.rhythm.startswith("timeSignature")]
+        if ts_syms:
             if saw_time_sig or measure_idx > 0:
                 current_seg += 1
             saw_time_sig = True
-            current_explicit = explicit_time_signature_length(rhythm)
+            current_explicit = next(
+                (
+                    val
+                    for s in ts_syms
+                    if (val := explicit_time_signature_length(s.rhythm)) is not None
+                ),
+                None,
+            )
+        if any("barline" in s.rhythm or "repeat" in s.rhythm for s in chord):
+            explicit.append(current_explicit)
+            segment_ids.append(current_seg)
+            measure_idx += 1
     while len(explicit) < len(measures):
         explicit.append(current_explicit)
         segment_ids.append(current_seg)

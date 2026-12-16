@@ -719,12 +719,32 @@ def _flatten_chords(chords: list[list[EncodedSymbol]]) -> list[EncodedSymbol]:
     return result
 
 
+def _is_barline_or_repeat(symbol: EncodedSymbol) -> bool:
+    return "barline" in symbol.rhythm or "repeat" in symbol.rhythm
+
+
+def _split_barline_chords(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
+    """Separate barline/repeat tokens that a stray `chord` glued onto notes or rests."""
+    result: list[list[EncodedSymbol]] = []
+    for chord in chords:
+        has_timed = any(s.rhythm.startswith(("note", "rest")) for s in chord)
+        barlines = [s for s in chord if _is_barline_or_repeat(s)]
+        if has_timed and barlines:
+            others = [s for s in chord if not _is_barline_or_repeat(s)]
+            if others:
+                result.append(others)
+            result.extend([b] for b in barlines)
+        else:
+            result.append(chord)
+    return result
+
+
 def _group_into_measures(chords: list[list[EncodedSymbol]]) -> list[list[list[EncodedSymbol]]]:
     measures = []
     current_measure = []
     for chord in chords:
         current_measure.append(chord)
-        if len(chord) > 0 and ("barline" in chord[0].rhythm or "repeat" in chord[0].rhythm):
+        if any(_is_barline_or_repeat(s) for s in chord):
             measures.append(current_measure)
             current_measure = []
     if len(current_measure) > 0:
@@ -758,8 +778,10 @@ def _position_durations(
     return totals
 
 
-def _get_duration_of_measure(measure: list[list[EncodedSymbol]]) -> Fraction:
-    totals = _position_durations(measure)
+def _get_duration_of_measure(
+    measure: list[list[EncodedSymbol]], *, strip_tuplets: bool = False
+) -> Fraction:
+    totals = _position_durations(measure, strip_tuplets=strip_tuplets)
     return max(totals.values(), default=Fraction(0))
 
 
@@ -768,6 +790,66 @@ def _get_typical_duration_of_measures(measures: list[list[list[EncodedSymbol]]])
     if len(durations) == 0:
         return Fraction(0)
     return sorted(durations)[len(durations) // 2]
+
+
+def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) -> list[Fraction]:
+    """
+    Compute the expected bar length per measure segmented by timeSignature tokens.
+
+    Uses the segment's raw median by default, but trusts an explicit `timeSignatureN/D`
+    when over-eager tuplets shrink the segment's raw median below `exp` while the
+    tuplet-stripped (plain) median matches `exp` exactly (e.g. compound 6/8 pages
+    where >50% of bars have false 3:2 triplets).
+    """
+    explicit: list[Fraction | None] = []
+    segment_ids: list[int] = []
+    seg_raw: list[list[Fraction]] = [[]]
+    seg_plain: list[list[Fraction]] = [[]]
+    current_explicit: Fraction | None = None
+    saw_time_sig = False
+
+    for idx, measure in enumerate(measures):
+        for chord in measure:
+            ts_syms = [s for s in chord if s.rhythm.startswith("timeSignature")]
+            if not ts_syms:
+                continue
+            if saw_time_sig or idx > 0:
+                seg_raw.append([])
+                seg_plain.append([])
+            saw_time_sig = True
+            current_explicit = next(
+                (
+                    val
+                    for s in ts_syms
+                    if (val := explicit_time_signature_length(s.rhythm)) is not None
+                ),
+                None,
+            )
+        seg_id = len(seg_raw) - 1
+        explicit.append(current_explicit)
+        segment_ids.append(seg_id)
+        raw_d = _get_duration_of_measure(measure, strip_tuplets=False)
+        plain_d = _get_duration_of_measure(measure, strip_tuplets=True)
+        if raw_d > 0:
+            seg_raw[seg_id].append(raw_d)
+        if plain_d > 0:
+            seg_plain[seg_id].append(plain_d)
+
+    fallback = _get_typical_duration_of_measures(measures)
+    seg_targets: list[tuple[Fraction, Fraction]] = []
+    for raw_lens, plain_lens in zip(seg_raw, seg_plain, strict=True):
+        raw_med = sorted(raw_lens)[len(raw_lens) // 2] if raw_lens else fallback
+        plain_med = sorted(plain_lens)[len(plain_lens) // 2] if plain_lens else raw_med
+        seg_targets.append((raw_med, plain_med))
+
+    targets: list[Fraction] = []
+    for exp, seg_id in zip(explicit, segment_ids, strict=True):
+        raw_med, plain_med = seg_targets[seg_id]
+        if exp is not None and (raw_med == exp or (raw_med < exp and plain_med == exp)):
+            targets.append(exp)
+        else:
+            targets.append(raw_med)
+    return targets
 
 
 def _is_power_of_two(n: int) -> bool:
@@ -961,9 +1043,9 @@ def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[Enco
     measures = _group_into_measures(chords)
     if len(measures) < 2:
         return _flatten_measures(measures)
-    typical = _get_typical_duration_of_measures(measures)
+    typicals = _typical_durations_per_measure(measures)
     result = []
-    for i, measure in enumerate(measures):
+    for i, (measure, typical) in enumerate(zip(measures, typicals, strict=True)):
         bad_positions = _positions_with_spurious_tuplets(measure, typical)
         cleaned = _remove_tuplets(measure, bad_positions) if bad_positions else measure
         if bad_positions:
@@ -1009,7 +1091,7 @@ def _only_keep_lower_staff_if_there_is_a_clef(
 def remove_duplicated_symbols(
     symbols: list[EncodedSymbol], cleanup_tuplets: bool = True
 ) -> list[EncodedSymbol]:
-    chords = _group_into_chords(symbols)
+    chords = _split_barline_chords(_group_into_chords(symbols))
     if cleanup_tuplets:
         chords = _fix_over_eager_tuplets(chords)
         chords = _only_keep_lower_staff_if_there_is_a_clef(chords)

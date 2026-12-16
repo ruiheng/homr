@@ -278,3 +278,18 @@ barline . . . . ."""
         expected = _expected_measure_lengths(voice, measures)
         self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])
         self.assertEqual(expected[2:4], [Fraction(1, 1), Fraction(1, 1)])
+
+    def test_mixed_barline_and_time_sig_chords_are_recognized(self) -> None:
+        """Mixed barline/timeSignature chords still split measures and set expected meter."""
+        mixed_header = """clef_G2 _ _ _ _ upper&timeSignature6/8 . . . . ."""
+        m_glued = """note_4. C5 _ _ _ upper
+note_8 D5 _ _ _ upper
+note_8 E5 _ _ _ upper
+note_8 F5 _ _ _ upper&barline . . . . ."""
+        voice = _voice(mixed_header, m_glued, m_glued)
+        measures = _split_into_measures(voice)
+        expected = _expected_measure_lengths(voice, measures)
+        self.assertEqual(len(measures), 3)  # 2 bars + trailing empty measure
+        self.assertEqual(len(measures[0]), 4)
+        self.assertEqual(len(measures[1]), 4)
+        self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])
