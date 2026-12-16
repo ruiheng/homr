@@ -10,12 +10,19 @@ from homr.staff_regions import StaffRegions
 from homr.staff_tta import (
     StaffScore,
     StaffTtaSpec,
+    is_rhythmic_branch_token,
     is_staff_nearly_straight,
     prepare_staff_variant,
     refine_anomalous_staffs,
+    refine_staff_with_kv_branching,
     score_staff_measures,
     should_accept_candidate,
     true_unit_size,
+)
+from homr.transformer.decoder_inference import (
+    DecoderSnapshot,
+    DecodeTraceStep,
+    RhythmCandidate,
 )
 from homr.transformer.vocabulary import EncodedSymbol, sort_token_chords
 
@@ -313,6 +320,245 @@ class TestRefineAnomalousStaffs(unittest.TestCase):
         # Only staff 1 was retried, and only once (short-circuited after View 1 became clean).
         self.assertEqual(calls, [1])
         self.assertEqual(out[0, 0], clean_s0)
+        self.assertEqual(out[1, 0], fixed_s1)
+
+
+def _with_barline_x(bar: list[EncodedSymbol], x: float) -> list[EncodedSymbol]:
+    out = list(bar)
+    last = out[-1]
+    out[-1] = EncodedSymbol(
+        last.rhythm,
+        last.pitch,
+        last.lift,
+        last.articulation,
+        last.slur,
+        last.position,
+        coordinates=np.array([[x, 128.0]], dtype=np.float32),
+    )
+    return out
+
+
+class TestKvBranching(unittest.TestCase):
+    def test_is_rhythmic_branch_token_filters_non_rhythmic(self) -> None:
+        for ok in ("note_16", "note_24", "note_32G", "rest_8", "rest_16.", "chord"):
+            self.assertTrue(is_rhythmic_branch_token(ok), ok)
+        for bad in (
+            "barline",
+            "dynamic_f",
+            "dynamic_p",
+            "octaveShift_8va",
+            "octaveShiftStop",
+            "voltaStart",
+            "clef_G2",
+            "keySignature_1",
+            "timeSignature/4",
+            "rest_2m",
+            "repeatEnd",
+            "bolddoublebarline",
+            "EOS",
+        ):
+            self.assertFalse(is_rhythmic_branch_token(bad), bad)
+
+    def test_fixes_multiple_anomalous_bars_independently_and_skips_clean_bars(self) -> None:
+        header = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+        ]
+        # Bar 0: bad (missing 1 eighth in upper); Bar 1: clean; Bar 2: bad (missing 1 eighth).
+        bar0_bad = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8"], ["note_4"] * 4), 400.0
+        )
+        bar1_clean = _with_barline_x(_make_bar(["note_4"] * 4, ["note_4"] * 4), 800.0)
+        bar2_bad = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8"], ["note_4"] * 4), 1200.0
+        )
+        raw_syms = header + bar0_bad + bar1_clean + bar2_bad
+
+        bar0_good = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8", "note_8"], ["note_4"] * 4),
+            405.0,
+        )
+        bar2_good = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8", "note_8"], ["note_4"] * 4),
+            1195.0,
+        )
+
+        # Put snapshots at step in bar0, very low margin step in clean bar1, and step in bar2.
+        st_bar0 = len(header) + 2
+        st_bar1 = len(header) + len(bar0_bad) + 1
+        st_bar2 = len(header) + len(bar0_bad) + len(bar1_clean) + 2
+        trace = [
+            DecodeTraceStep(
+                step=i,
+                rhythm=s.rhythm,
+                position=s.position,
+                margin=0.99,
+                alternatives=(),
+            )
+            for i, s in enumerate(raw_syms)
+        ]
+        trace[st_bar0] = DecodeTraceStep(
+            step=st_bar0,
+            rhythm="note_8",
+            position="upper",
+            margin=0.20,
+            alternatives=(RhythmCandidate(token_id=101, rhythm="note_4", prob=0.25),),
+        )
+        trace[st_bar1] = DecodeTraceStep(
+            step=st_bar1,
+            rhythm="note_4",
+            position="upper",
+            margin=0.01,  # Lowest margin overall, but inside clean bar 1!
+            alternatives=(RhythmCandidate(token_id=102, rhythm="note_8", prob=0.45),),
+        )
+        trace[st_bar2] = DecodeTraceStep(
+            step=st_bar2,
+            rhythm="note_8",
+            position="upper",
+            margin=0.30,
+            alternatives=(RhythmCandidate(token_id=103, rhythm="note_4", prob=0.20),),
+        )
+        snaps = {
+            st: DecoderSnapshot(
+                step=st, cache=[], prefix_symbols=raw_syms[:st], last_tokens=(0,) * 5
+            )
+            for st in (st_bar0, st_bar1, st_bar2)
+        }
+        branched_steps: list[tuple[int, int | None]] = []
+
+        def fake_branch(
+            snap: DecoderSnapshot, forced_id: int, stop_bars: int | None
+        ) -> list[EncodedSymbol]:
+            branched_steps.append((snap.step, stop_bars))
+            if snap.step == st_bar0 and forced_id == 101:
+                return header + bar0_good
+            if snap.step == st_bar2 and forced_id == 103:
+                return header + bar0_bad + bar1_clean + bar2_good
+            return raw_syms
+
+        staff = _make_grand_staff()
+        dummy_img = np.full((256, 1280), 255, dtype=np.uint8)
+        base_score = score_staff_measures(
+            raw_syms, _measures_from(raw_syms), Fraction(1, 1), is_grandstaff=True
+        )
+        self.assertEqual(base_score.anomalous_bars, (0, 2))
+
+        fixed, final_score, desc = refine_staff_with_kv_branching(
+            dummy_img,
+            staff,
+            lambda pt: pt,
+            base_score,
+            lambda _img: (raw_syms, trace, snaps, fake_branch),
+            lambda syms, _img, _st, _tp: syms,
+            lambda syms: score_staff_measures(
+                syms, _measures_from(syms), Fraction(1, 1), is_grandstaff=True
+            ),
+        )
+        self.assertIsNotNone(fixed)
+        self.assertTrue(final_score.is_clean())
+        self.assertIsNotNone(desc)
+        # Clean bar 1 must never be branched; both bad bars fixed with bar-bounded decode (stop=1).
+        self.assertEqual(branched_steps, [(st_bar0, 1), (st_bar2, 1)])
+
+    def test_shifted_barline_falls_back_to_full_tail_decode(self) -> None:
+        header = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+        ]
+        bar0_bad = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8"], ["note_4"] * 4), 400.0
+        )
+        bar1_clean = _with_barline_x(_make_bar(["note_4"] * 4, ["note_4"] * 4), 800.0)
+        raw_syms = header + bar0_bad + bar1_clean
+
+        bar0_shifted = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8", "note_8", "note_8"], ["note_4"] * 4),
+            550.0,  # Shifted by +150px (> 40px tolerance)
+        )
+        full_good = header + bar0_shifted + bar1_clean
+
+        st = len(header) + 2
+        trace = [DecodeTraceStep(i, s.rhythm, s.position, 0.99, ()) for i, s in enumerate(raw_syms)]
+        trace[st] = DecodeTraceStep(
+            st, "note_8", "upper", 0.25, (RhythmCandidate(201, "note_4", 0.30),)
+        )
+        snaps = {st: DecoderSnapshot(st, [], raw_syms[:st], (0,) * 5)}
+        calls: list[int | None] = []
+
+        def fake_branch(
+            _snap: DecoderSnapshot, _fid: int, stop_bars: int | None
+        ) -> list[EncodedSymbol]:
+            calls.append(stop_bars)
+            return (header + bar0_shifted) if stop_bars == 1 else full_good
+
+        base_score = score_staff_measures(
+            raw_syms, _measures_from(raw_syms), Fraction(1, 1), is_grandstaff=True
+        )
+        fixed, final_score, _ = refine_staff_with_kv_branching(
+            np.full((256, 1280), 255, dtype=np.uint8),
+            _make_grand_staff(),
+            lambda pt: pt,
+            base_score,
+            lambda _img: (raw_syms, trace, snaps, fake_branch),
+            lambda syms, _img, _st, _tp: syms,
+            lambda syms: score_staff_measures(
+                syms, _measures_from(syms), Fraction(1, 1), is_grandstaff=True
+            ),
+        )
+        self.assertEqual(calls, [1, None])
+        self.assertIsNotNone(fixed)
+        self.assertTrue(final_score.is_clean())
+
+    def test_refine_anomalous_staffs_skips_kv_when_image_tta_fixes_staff(self) -> None:
+        page = np.full((900, 1700), 255, dtype=np.uint8)
+        debug = Debug(page, "mixed.png", debug=False)
+        st0 = _make_grand_staff(y_top=120.0)
+        st1 = _make_grand_staff(y_top=520.0)
+        ms = [MultiStaff([st0], []), MultiStaff([st1], [])]
+        clean_s0 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            EncodedSymbol("timeSignature_4/4"),
+            *_make_bar(["note_4"] * 4, ["note_4"] * 4),
+        ]
+        bad_s1 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            *_make_bar(["note_4", "note_4", "note_8", "note_8", "note_8"], ["note_4"] * 4),
+        ]
+        fixed_s1 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            *_make_bar(
+                ["note_4", "note_4", "note_8", "note_8", "note_8", "note_8"], ["note_4"] * 4
+            ),
+        ]
+        raw = {(0, 0): clean_s0, (1, 0): bad_s1}
+        kv_calls = 0
+
+        def fake_kv(_img: np.ndarray):
+            nonlocal kv_calls
+            kv_calls += 1
+            return ([], [], {}, lambda _s, _f, _b: [])
+
+        out = refine_anomalous_staffs(
+            debug,
+            ms,
+            [(0,), (0,)],
+            raw,
+            page,
+            StaffRegions(ms),
+            lambda _i, _o, _img, _s, _tp: fixed_s1,
+            prepared_base={(1, 0): (np.full((256, 1280), 255, dtype=np.uint8), st1, lambda p: p)},
+            kv_trace_fn=fake_kv,
+            postprocess_fn=lambda syms, _img, _st, _tp: syms,
+        )
+        self.assertEqual(kv_calls, 0)
         self.assertEqual(out[1, 0], fixed_s1)
 
 

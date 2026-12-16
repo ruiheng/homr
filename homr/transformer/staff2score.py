@@ -27,12 +27,19 @@ class Staff2Score:
                 "Failed to find tokenizer config" + self.config.filepaths.rhythmtokenizer
             )  # noqa: E501
 
+    def encode_context(self, image: NDArray) -> NDArray:
+        """Encode `image` into decoder context cast to the decoder's expected dtype."""
+        x = _transform(image=image)
+        context = self.encoder.generate(x)
+        context_dtype = np.float16 if self.decoder.fp16 else np.float32
+        if context.dtype != context_dtype:
+            context = context.astype(context_dtype)
+        return context
+
     def predict(self, image: NDArray) -> list[EncodedSymbol]:
         """
         Inference an image (NDArray) using Tromr.
         """
-        x = _transform(image=image)
-
         t0 = perf_counter()
 
         # Create special tokens
@@ -43,10 +50,7 @@ class Staff2Score:
         # different precisions (e.g. the CoreML encoder is fp16 while the
         # decoder stays on the fp32 CPU model), so cast the context to the
         # dtype the decoder expects before handing it over.
-        context = self.encoder.generate(x)
-        context_dtype = np.float16 if self.decoder.fp16 else np.float32
-        if context.dtype != context_dtype:
-            context = context.astype(context_dtype)
+        context = self.encode_context(image)
 
         # Make a prediction using decoder
         out = self.decoder.generate(

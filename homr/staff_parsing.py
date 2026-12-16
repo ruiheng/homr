@@ -1,6 +1,7 @@
 import itertools
 import math
 from collections import Counter
+from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -14,11 +15,22 @@ from homr.number_recognition import read_numbers
 from homr.point_mapping import PointMapping, chain, identity, undo_crop, undo_resize
 from homr.simple_logging import eprint
 from homr.staff_dewarping import StaffDewarping, dewarp_staff_image
-from homr.staff_parsing_tromr import parse_staff_tromr
+from homr.staff_parsing_tromr import (
+    filter_grandstaff_symbols,
+    get_inference,
+    parse_staff_tromr,
+)
 from homr.staff_regions import StaffRegions
-from homr.staff_tta import refine_anomalous_staffs
+from homr.staff_tta import (
+    _KV_MAX_SNAPSHOTS,
+    _KV_MIN_ALT_PROB,
+    _KV_SNAPSHOT_MARGIN_THRESHOLD,
+    is_rhythmic_branch_token,
+    refine_anomalous_staffs,
+)
 from homr.system_repair import _layout
 from homr.transformer.configs import Config, default_config
+from homr.transformer.decoder_inference import DecoderSnapshot, DecodeTraceStep
 from homr.transformer.vocabulary import EncodedSymbol, remove_duplicated_symbols
 from homr.triplet_restoration import restore_unmarked_triplets
 from homr.type_definitions import NDArray
@@ -231,6 +243,22 @@ def _get_symbol_center(symbol: EncodedSymbol) -> tuple[float, float] | None:
     return float(center[0]), float(center[1])
 
 
+def _postprocess_staff_symbols(
+    raw_symbols: list[EncodedSymbol],
+    staff_image: NDArray,
+    transformed_staff: Staff,
+    staff_to_page: PointMapping,
+    page_to_input_image: PointMapping = identity,
+) -> list[EncodedSymbol]:
+    result = filter_grandstaff_symbols(raw_symbols, transformed_staff)
+    result = read_numbers(staff_image, result, transformed_staff)
+    for symbol in result:
+        center = _get_symbol_center(symbol)
+        if center is not None:
+            symbol.image_coordinates = page_to_input_image(staff_to_page(center))
+    return result
+
+
 def _recognize_prepared_staff(
     debug: Debug,
     index: int,
@@ -244,11 +272,9 @@ def _recognize_prepared_staff(
 ) -> list[EncodedSymbol]:
     eprint("Running TrOmr inference on staff image", index)
     result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
-    result = read_numbers(staff_image, result, transformed_staff)
-    for symbol in result:
-        center = _get_symbol_center(symbol)
-        if center is not None:
-            symbol.image_coordinates = page_to_input_image(staff_to_page(center))
+    result = _postprocess_staff_symbols(
+        result, staff_image, transformed_staff, staff_to_page, page_to_input_image
+    )
     if write_debug and debug.debug:
         result_image = staff_image.copy()
         for i, symbol in enumerate(result):
@@ -453,6 +479,7 @@ def parse_staffs(
     """
     i = 0
     raw_results: dict[tuple[int, int], list[EncodedSymbol]] = {}
+    prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
     regions = StaffRegions(staffs)
     for staff_index, row in enumerate(staffs):
         for pos, staff in enumerate(row.staffs):
@@ -460,14 +487,24 @@ def parse_staffs(
                 eprint("Ignoring staff due to selected_staff argument", i)
                 i += 1
                 continue
-            result_staff = parse_staff_image(
-                debug, i, staff, image, regions, config, page_to_input_image
+            staff_image, transformed_staff, staff_to_page = prepare_staff_image(
+                debug, i, staff, image, regions=regions
+            )
+            result_staff = _recognize_prepared_staff(
+                debug,
+                i,
+                staff_image,
+                transformed_staff,
+                staff_to_page,
+                config,
+                page_to_input_image,
             )
             i += 1
             if len(result_staff) == 0:
                 eprint("Skipping empty staff", i - 1)
                 continue
             raw_results[staff_index, pos] = result_staff
+            prepared_base[staff_index, pos] = (staff_image, transformed_staff, staff_to_page)
 
     parts = [tuple(range(len(row.staffs))) for row in staffs]
     if len({len(staff.staffs) for staff in staffs}) > 1:
@@ -489,6 +526,33 @@ def parse_staffs(
             parts = assigned
 
     if enable_tta and selected_staff < 0 and raw_results:
+
+        def _kv_trace(
+            staff_img: NDArray,
+        ) -> tuple[
+            list[EncodedSymbol],
+            list[DecodeTraceStep],
+            dict[int, DecoderSnapshot],
+            Callable[[DecoderSnapshot, int, int | None], list[EncodedSymbol]],
+        ]:
+            model = get_inference(config)
+            context = model.encode_context(staff_img)
+            syms, trace, snaps = model.decoder.generate_with_trace(
+                context,
+                snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
+                min_alt_prob=_KV_MIN_ALT_PROB,
+                max_snapshots=_KV_MAX_SNAPSHOTS,
+                eligible_token_fn=is_rhythmic_branch_token,
+            )
+            return (
+                syms,
+                trace,
+                snaps,
+                lambda snap, forced_id, stop_bars: model.decoder.branch_from_snapshot(
+                    snap, forced_id, context=context, stop_after_barlines=stop_bars
+                ),
+            )
+
         raw_results = refine_anomalous_staffs(
             debug,
             staffs,
@@ -507,6 +571,11 @@ def parse_staffs(
                 write_debug=False,
             ),
             inherited_times=inherited_times,
+            prepared_base=prepared_base,
+            kv_trace_fn=_kv_trace,
+            postprocess_fn=lambda syms, s_img, s_tr, s_tp: _postprocess_staff_symbols(
+                syms, s_img, s_tr, s_tp, page_to_input_image
+            ),
         )
 
     # For simplicity we call every staff in a multi staff a voice,

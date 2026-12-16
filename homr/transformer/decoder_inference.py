@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -11,6 +13,45 @@ from homr.type_definitions import NDArray
 
 _DEGENERATE_MIN_TAIL = 36
 _DEGENERATE_MAX_PERIOD = 4
+
+
+@dataclass(frozen=True)
+class RhythmCandidate:
+    """One top-k rhythm hypothesis emitted by the decoder at a single step."""
+
+    token_id: int
+    rhythm: str
+    prob: float
+
+
+@dataclass(frozen=True)
+class DecodeTraceStep:
+    """Per-step confidence metadata recorded during a traced greedy decode."""
+
+    step: int
+    rhythm: str
+    position: str
+    margin: float
+    alternatives: tuple[RhythmCandidate, ...]
+
+
+@dataclass
+class DecoderSnapshot:
+    """Reusable KV-cache state immediately before executing `step`."""
+
+    step: int
+    cache: list[NDArray]
+    prefix_symbols: list[EncodedSymbol]
+    last_tokens: tuple[int, int, int, int, int]
+
+
+def _top_k_probs(logits: NDArray, k: int = 3) -> list[tuple[int, float]]:
+    arr = np.asarray(logits, dtype=np.float64)
+    shifted = arr - float(np.max(arr))
+    exp = np.exp(shifted)
+    probs = exp / float(np.sum(exp))
+    top_indices = np.argsort(probs)[::-1][:k]
+    return [(int(idx), float(probs[int(idx)])) for idx in top_indices]
 
 
 def _trim_degenerate_tail(
@@ -192,6 +233,205 @@ class ScoreDecoder:
             out_rhythm = np.concatenate((out_rhythm, rhythm_sample), axis=-1)
             out_articulations = np.concatenate((out_articulations, articulation_sample), axis=-1)
             out_slurs = np.concatenate((out_slurs, slur_sample), axis=-1)
+
+        return symbols
+
+    def _run_step(
+        self,
+        step: int,
+        last_tokens: tuple[int, int, int, int, int],
+        context_step: NDArray,
+        cache: list[Any],
+        kv_input_names: list[str],
+        output_names: list[str],
+    ) -> tuple[list[Any], NDArray, NDArray, NDArray, NDArray, NDArray, NDArray, NDArray]:
+        r_id, p_id, l_id, a_id, s_id = last_tokens
+        self.io_binding.bind_cpu_input("rhythms", np.array([[r_id]], dtype=np.int64))
+        self.io_binding.bind_cpu_input("pitchs", np.array([[p_id]], dtype=np.int64))
+        self.io_binding.bind_cpu_input("lifts", np.array([[l_id]], dtype=np.int64))
+        self.io_binding.bind_cpu_input("articulations", np.array([[a_id]], dtype=np.int64))
+        self.io_binding.bind_cpu_input("slurs", np.array([[s_id]], dtype=np.int64))
+        self.io_binding.bind_cpu_input("context", context_step)
+        self.io_binding.bind_cpu_input("cache_len", np.array([step], dtype=np.int64))
+        for name, cache_val in zip(kv_input_names, cache, strict=True):
+            self.io_binding.bind_ortvalue_input(name, cache_val)
+        for name in output_names:
+            self.io_binding.bind_output(name, self.device, self.device_id)
+        self.net.run_with_iobinding(iobinding=self.io_binding)
+        outputs = self.io_binding.get_outputs()
+        return (
+            outputs[7:],
+            outputs[0].numpy()[0, -1, :],
+            outputs[1].numpy()[0, -1, :],
+            outputs[2].numpy()[0, -1, :],
+            outputs[3].numpy()[0, -1, :],
+            outputs[4].numpy()[0, -1, :],
+            outputs[5].numpy()[0, -1, :],
+            outputs[6].numpy(),
+        )
+
+    def generate_with_trace(
+        self,
+        context: NDArray,
+        *,
+        snapshot_margin_threshold: float = 0.75,
+        min_alt_prob: float = 0.06,
+        max_snapshots: int = 16,
+        eligible_token_fn: Callable[[str], bool] | None = None,
+    ) -> tuple[list[EncodedSymbol], list[DecodeTraceStep], dict[int, DecoderSnapshot]]:
+        """Greedy decode recording per-step rhythm confidence and bounded KV snapshots."""
+        cache_init, kv_input_names, kv_output_names = self.init_cache()
+        cache: list[Any] = list(cache_init)
+        output_names = self.output_names + kv_output_names
+        context_reduced = context[:, :1]
+
+        symbols: list[EncodedSymbol] = []
+        trace: list[DecodeTraceStep] = []
+        snapshots: dict[int, DecoderSnapshot] = {}
+        snap_margins: dict[int, float] = {}
+        last_tokens: tuple[int, int, int, int, int] = (1, 0, 0, 0, 0)
+
+        for step in range(self.max_seq_len):
+            # Capture pre-step cache only if this step could be a snapshot candidate;
+            # because we don't know margin until after the step runs, keep a cheap
+            # reference to the current OrtValue list until the step completes.
+            pre_cache: list[Any] = cache
+            pre_tokens = last_tokens
+            ctx = context if step == 0 else context_reduced
+            cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
+                step, last_tokens, ctx, cache, kv_input_names, output_names
+            )
+
+            top3 = _top_k_probs(r_log, k=3)
+            r_next = top3[0][0]
+            if r_next == self.eos_token:
+                break
+
+            top1_tok = self.inv_rhythm_vocab[r_next]
+            _, top2_prob = top3[1] if len(top3) > 1 else (r_next, 0.0)
+            margin = top3[0][1] - top2_prob
+            alts = tuple(
+                RhythmCandidate(token_id=tid, rhythm=self.inv_rhythm_vocab[tid], prob=prob)
+                for tid, prob in top3[1:]
+                if tid != self.eos_token and prob >= min_alt_prob
+            )
+
+            if (
+                max_snapshots > 0
+                and margin < snapshot_margin_threshold
+                and alts
+                and (
+                    eligible_token_fn is None
+                    or (
+                        eligible_token_fn(top1_tok)
+                        and any(eligible_token_fn(alt.rhythm) for alt in alts)
+                    )
+                )
+            ):
+                should_save = len(snapshots) < max_snapshots
+                evict_step: int | None = None
+                if not should_save and snap_margins:
+                    worst_step = max(snap_margins, key=snap_margins.__getitem__)
+                    if margin < snap_margins[worst_step]:
+                        should_save = True
+                        evict_step = worst_step
+                if should_save:
+                    if evict_step is not None:
+                        del snapshots[evict_step]
+                        del snap_margins[evict_step]
+                    snapshots[step] = DecoderSnapshot(
+                        step=step,
+                        cache=[c.numpy().copy() for c in pre_cache],
+                        prefix_symbols=list(symbols),
+                        last_tokens=pre_tokens,
+                    )
+                    snap_margins[step] = margin
+
+            p_next = int(np.argmax(p_log))
+            l_next = int(np.argmax(l_log))
+            a_next = int(np.argmax(a_log))
+            s_next = int(np.argmax(s_log))
+            pos_next = int(np.argmax(pos_log))
+            attn_coords: Any = attn
+            sym = EncodedSymbol(
+                rhythm=top1_tok,
+                pitch=self.inv_pitch_vocab[p_next],
+                lift=self.inv_lift_vocab[l_next],
+                articulation=self.inv_articulation_vocab[a_next],
+                slur=self.inv_slur_vocab[s_next],
+                position=self.inv_position_vocab[pos_next],
+                coordinates=attn_coords,
+            )
+            symbols.append(sym)
+            trace.append(
+                DecodeTraceStep(
+                    step=step,
+                    rhythm=top1_tok,
+                    position=sym.position,
+                    margin=margin,
+                    alternatives=alts,
+                )
+            )
+            trimmed = _trim_degenerate_tail(symbols)
+            if trimmed is not None:
+                return trimmed, trace[: len(trimmed)], snapshots
+            last_tokens = (r_next, p_next, l_next, a_next, s_next)
+
+        return symbols, trace, snapshots
+
+    def branch_from_snapshot(
+        self,
+        snapshot: DecoderSnapshot,
+        forced_rhythm_id: int,
+        *,
+        context: NDArray,
+        stop_after_barlines: int | None = None,
+    ) -> list[EncodedSymbol]:
+        """Resume greedy decoding from `snapshot`, forcing `forced_rhythm_id` at `snapshot.step`."""
+        _, kv_input_names, kv_output_names = self.init_cache()
+        output_names = self.output_names + kv_output_names
+        context_reduced = context[:, :1]
+        cache: list[Any] = [
+            ort.OrtValue.ortvalue_from_numpy(arr, self.device, self.device_id)
+            for arr in snapshot.cache
+        ]
+        symbols = list(snapshot.prefix_symbols)
+        last_tokens = snapshot.last_tokens
+        emitted_barlines = 0
+
+        for step in range(snapshot.step, self.max_seq_len):
+            ctx = context if step == 0 else context_reduced
+            cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
+                step, last_tokens, ctx, cache, kv_input_names, output_names
+            )
+            r_next = forced_rhythm_id if step == snapshot.step else int(np.argmax(r_log))
+            if r_next == self.eos_token:
+                break
+
+            p_next = int(np.argmax(p_log))
+            l_next = int(np.argmax(l_log))
+            a_next = int(np.argmax(a_log))
+            s_next = int(np.argmax(s_log))
+            pos_next = int(np.argmax(pos_log))
+            attn_coords: Any = attn
+            sym = EncodedSymbol(
+                rhythm=self.inv_rhythm_vocab[r_next],
+                pitch=self.inv_pitch_vocab[p_next],
+                lift=self.inv_lift_vocab[l_next],
+                articulation=self.inv_articulation_vocab[a_next],
+                slur=self.inv_slur_vocab[s_next],
+                position=self.inv_position_vocab[pos_next],
+                coordinates=attn_coords,
+            )
+            symbols.append(sym)
+            trimmed = _trim_degenerate_tail(symbols)
+            if trimmed is not None:
+                return trimmed
+            if stop_after_barlines is not None and is_barline_or_repeat(sym):
+                emitted_barlines += 1
+                if emitted_barlines >= stop_after_barlines:
+                    break
+            last_tokens = (r_next, p_next, l_next, a_next, s_next)
 
         return symbols
 

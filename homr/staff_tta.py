@@ -37,6 +37,7 @@ from homr.simple_logging import eprint
 from homr.staff_dewarping import dewarp_staff_image
 from homr.staff_regions import StaffRegions
 from homr.transformer.configs import default_config
+from homr.transformer.decoder_inference import DecoderSnapshot, DecodeTraceStep
 from homr.transformer.vocabulary import (
     EncodedSymbol,
     is_barline_or_repeat,
@@ -50,6 +51,12 @@ _TR_OMR_MAX_HEIGHT = default_config.max_height
 _TR_OMR_MAX_WIDTH = default_config.max_width
 _STRAIGHT_STAFF_DRIFT_PX = 3.0
 _MAX_TTA_STAFFS_PER_PAGE = 6
+_KV_SNAPSHOT_MARGIN_THRESHOLD = 0.75
+_KV_MIN_ALT_PROB = 0.06
+_KV_MAX_SNAPSHOTS = 16
+_KV_MAX_BRANCHES_PER_STAFF = 6
+_KV_MAX_BRANCHES_PER_BAR = 3
+_KV_BARLINE_X_TOLERANCE_PX = 40.0
 
 
 @dataclass(frozen=True)
@@ -99,12 +106,27 @@ class StaffScore:
     has_lower_notes: bool
     leading_clefs: tuple[str, ...]
     has_oversized_bar: bool
+    anomalous_bars: tuple[int, ...] = ()
 
     def rank_key(self) -> tuple[int, int, int, int]:
         return (self.bad_total, self.non_binary, self.hand_mismatch, self.bad_upper)
 
     def is_clean(self) -> bool:
         return self.bad_total == 0 and self.non_binary == 0 and self.hand_mismatch == 0
+
+
+def is_rhythmic_branch_token(token: str) -> bool:
+    """True for rhythm/chord tokens safe to explore during KV-cache branching.
+
+    Excludes non-rhythmic markings (dynamics, octave shifts, voltas, clefs, key/time
+    signatures) and barlines so branching never perturbs measure structure or decoder
+    state via unrelated ornament flips.
+    """
+    if token.startswith("note_"):
+        return True
+    if token.startswith("rest_") and not token.endswith("m"):
+        return True
+    return token == "chord"
 
 
 def true_unit_size(staff: Staff) -> float:
@@ -385,6 +407,7 @@ def score_staff_measures(
     non_binary = 0
     hand_mismatch = 0
     has_oversized_bar = False
+    anomalous_bars: list[int] = []
     first_mi = musical_indices[0]
     last_mi = musical_indices[-1]
 
@@ -434,20 +457,26 @@ def score_staff_measures(
             ):
                 continue
 
+        bar_is_bad = False
         if upper is not None and upper != expected:
             bad_upper += 1
+            bar_is_bad = True
             if not _is_binary_subdivision(upper):
                 non_binary += 1
             if upper >= expected * Fraction(9, 5):
                 has_oversized_bar = True
         if is_grandstaff and lower is not None and lower != expected:
             bad_lower += 1
+            bar_is_bad = True
             if not _is_binary_subdivision(lower):
                 non_binary += 1
             if lower >= expected * Fraction(9, 5):
                 has_oversized_bar = True
         if is_grandstaff and upper is not None and lower is not None and upper != lower:
             hand_mismatch += 1
+            bar_is_bad = True
+        if bar_is_bad:
+            anomalous_bars.append(pos_in_list)
 
     return StaffScore(
         bad_total=bad_upper + bad_lower,
@@ -459,6 +488,7 @@ def score_staff_measures(
         has_lower_notes=has_lower_notes,
         leading_clefs=clefs,
         has_oversized_bar=has_oversized_bar,
+        anomalous_bars=tuple(anomalous_bars),
     )
 
 
@@ -550,6 +580,211 @@ RecognizeStaffFn = Callable[
     list[EncodedSymbol],
 ]
 
+KvTraceFn = Callable[
+    [NDArray],
+    tuple[
+        list[EncodedSymbol],
+        list[DecodeTraceStep],
+        dict[int, DecoderSnapshot],
+        Callable[[DecoderSnapshot, int, int | None], list[EncodedSymbol]],
+    ],
+]
+
+PostprocessRawFn = Callable[
+    [list[EncodedSymbol], NDArray, Staff, PointMapping],
+    list[EncodedSymbol],
+]
+
+
+def _symbol_canvas_x(symbol: EncodedSymbol) -> float | None:
+    if symbol.coordinates is None or symbol.rhythm == "chord":
+        return None
+    coords = np.asarray(symbol.coordinates, dtype=np.float64).reshape(-1)
+    if len(coords) < 1 or np.isnan(coords[0]):
+        return None
+    return float(coords[0])
+
+
+def _raw_musical_bar_spans(
+    raw_symbols: list[EncodedSymbol],
+) -> list[tuple[int, int, float | None]]:
+    """Return inclusive `(start, end, barline_x)` spans for musical measures in `raw_symbols`."""
+    spans: list[tuple[int, int, float | None]] = []
+    start = 0
+    for idx, sym in enumerate(raw_symbols):
+        if is_barline_or_repeat(sym):
+            segment = raw_symbols[start : idx + 1]
+            if any(s.rhythm.startswith(("note", "rest", "measureRest")) for s in segment):
+                spans.append((start, idx, _symbol_canvas_x(sym)))
+                start = idx + 1
+    if start < len(raw_symbols):
+        segment = raw_symbols[start:]
+        if any(s.rhythm.startswith(("note", "rest", "measureRest")) for s in segment):
+            spans.append((start, len(raw_symbols) - 1, None))
+    return spans
+
+
+def _assemble_spliced_symbols(
+    raw_symbols: list[EncodedSymbol],
+    spans: list[tuple[int, int, float | None]],
+    overrides: dict[int, list[EncodedSymbol]],
+) -> list[EncodedSymbol]:
+    if not overrides or not spans:
+        return list(raw_symbols)
+    out: list[EncodedSymbol] = []
+    cursor = 0
+    for bar_idx, (start, end, _) in enumerate(spans):
+        if start > cursor:
+            out.extend(raw_symbols[cursor:start])
+        if bar_idx in overrides:
+            out.extend(overrides[bar_idx])
+        else:
+            out.extend(raw_symbols[start : end + 1])
+        cursor = end + 1
+    if cursor < len(raw_symbols):
+        out.extend(raw_symbols[cursor:])
+    return out
+
+
+def refine_staff_with_kv_branching(
+    staff_img: NDArray,
+    transformed_staff: Staff,
+    staff_to_page: PointMapping,
+    base_score: StaffScore,
+    kv_trace_fn: KvTraceFn,
+    postprocess_fn: PostprocessRawFn,
+    score_candidate_fn: Callable[[list[EncodedSymbol]], StaffScore],
+    *,
+    max_branches: int = _KV_MAX_BRANCHES_PER_STAFF,
+    max_branches_per_bar: int = _KV_MAX_BRANCHES_PER_BAR,
+) -> tuple[list[EncodedSymbol] | None, StaffScore, str | None]:
+    """Explore low-confidence rhythmic decoder branches inside anomalous bars only."""
+    if base_score.is_clean() or max_branches <= 0:
+        return None, base_score, None
+
+    raw_syms, trace, snapshots, branch_fn = kv_trace_fn(staff_img)
+    if not raw_syms or not snapshots:
+        return None, base_score, None
+
+    spans = _raw_musical_bar_spans(raw_syms)
+    aligned_bars = (
+        len(spans) == base_score.measure_count
+        and len(base_score.anomalous_bars) > 0
+        and not base_score.has_oversized_bar
+    )
+
+    best_score = base_score
+    best_syms: list[EncodedSymbol] | None = None
+    best_desc: list[str] = []
+    branches_used = 0
+
+    if aligned_bars:
+        committed_bars: dict[int, list[EncodedSymbol]] = {}
+        for bar_idx in base_score.anomalous_bars:
+            if branches_used >= max_branches or best_score.is_clean():
+                break
+            if bar_idx not in best_score.anomalous_bars:
+                continue
+            b_start, b_end, orig_bar_x = spans[bar_idx]
+            bar_steps = [
+                tr
+                for tr in trace[b_start : b_end + 1]
+                if tr.step in snapshots and is_rhythmic_branch_token(tr.rhythm)
+            ]
+            bar_steps.sort(key=lambda tr: tr.margin)
+            bar_branches = 0
+
+            for tr in bar_steps:
+                if (
+                    branches_used >= max_branches
+                    or bar_branches >= max_branches_per_bar
+                    or bar_idx not in best_score.anomalous_bars
+                ):
+                    break
+                snap = snapshots[tr.step]
+                for alt in tr.alternatives:
+                    if branches_used >= max_branches or bar_branches >= max_branches_per_bar:
+                        break
+                    if not is_rhythmic_branch_token(alt.rhythm) or alt.prob < _KV_MIN_ALT_PROB:
+                        continue
+                    branches_used += 1
+                    bar_branches += 1
+
+                    use_bounded = orig_bar_x is not None
+                    branched = branch_fn(snap, alt.token_id, 1 if use_bounded else None)
+                    cand_raw: list[EncodedSymbol] | None = None
+                    new_bar_slice: list[EncodedSymbol] | None = None
+
+                    if use_bounded:
+                        candidate_slice = branched[b_start:]
+                        if candidate_slice and is_barline_or_repeat(candidate_slice[-1]):
+                            cand_x = _symbol_canvas_x(candidate_slice[-1])
+                            if (
+                                cand_x is None
+                                or orig_bar_x is None
+                                or abs(cand_x - orig_bar_x) <= _KV_BARLINE_X_TOLERANCE_PX
+                            ):
+                                new_bar_slice = candidate_slice
+                                trial_overrides = dict(committed_bars)
+                                trial_overrides[bar_idx] = new_bar_slice
+                                cand_raw = _assemble_spliced_symbols(
+                                    raw_syms, spans, trial_overrides
+                                )
+                        if cand_raw is None and not committed_bars:
+                            # Barline shifted; retry full tail once if no prior splice.
+                            cand_raw = branch_fn(snap, alt.token_id, None)
+                    else:
+                        new_bar_slice = branched[b_start:]
+                        trial_overrides = dict(committed_bars)
+                        trial_overrides[bar_idx] = new_bar_slice
+                        cand_raw = _assemble_spliced_symbols(raw_syms, spans, trial_overrides)
+
+                    if not cand_raw:
+                        continue
+                    processed = postprocess_fn(
+                        cand_raw, staff_img, transformed_staff, staff_to_page
+                    )
+                    cand_score = score_candidate_fn(processed)
+                    if should_accept_candidate(best_score, cand_score):
+                        best_score = cand_score
+                        best_syms = processed
+                        best_desc.append(f"s{tr.step}:{tr.rhythm}->{alt.rhythm}")
+                        if new_bar_slice is not None:
+                            committed_bars[bar_idx] = new_bar_slice
+                        else:
+                            # Full-tail replacement invalidated raw spans; stop further splices.
+                            return best_syms, best_score, "+".join(best_desc)
+                        if bar_idx not in best_score.anomalous_bars or best_score.is_clean():
+                            break
+    else:
+        cand_steps = [
+            tr for tr in trace if tr.step in snapshots and is_rhythmic_branch_token(tr.rhythm)
+        ]
+        cand_steps.sort(key=lambda tr: tr.margin)
+        for tr in cand_steps:
+            if branches_used >= max_branches or best_score.is_clean():
+                break
+            snap = snapshots[tr.step]
+            for alt in tr.alternatives:
+                if branches_used >= max_branches:
+                    break
+                if not is_rhythmic_branch_token(alt.rhythm) or alt.prob < _KV_MIN_ALT_PROB:
+                    continue
+                branches_used += 1
+                cand_raw = branch_fn(snap, alt.token_id, None)
+                if not cand_raw:
+                    continue
+                processed = postprocess_fn(cand_raw, staff_img, transformed_staff, staff_to_page)
+                cand_score = score_candidate_fn(processed)
+                if should_accept_candidate(best_score, cand_score):
+                    best_score = cand_score
+                    best_syms = processed
+                    best_desc = [f"s{tr.step}:{tr.rhythm}->{alt.rhythm}"]
+                    if best_score.is_clean():
+                        break
+
+    return best_syms, best_score, ("+".join(best_desc) if best_desc else None)
+
 
 def refine_anomalous_staffs(
     debug: Debug,
@@ -563,9 +798,12 @@ def refine_anomalous_staffs(
     inherited_times: list[TimeSignature | None] | None = None,
     specs: tuple[StaffTtaSpec, ...] = DEFAULT_TTA_SPECS,
     max_staffs: int = _MAX_TTA_STAFFS_PER_PAGE,
+    prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] | None = None,
+    kv_trace_fn: KvTraceFn | None = None,
+    postprocess_fn: PostprocessRawFn | None = None,
 ) -> dict[tuple[int, int], list[EncodedSymbol]]:
     """Re-parse only staffs with rhythmic anomalies and keep strictly better candidates."""
-    if not raw_results or not specs or max_staffs <= 0:
+    if not raw_results or max_staffs <= 0 or (not specs and kv_trace_fn is None):
         return raw_results
 
     # Map (staff_index, pos) -> flat staff index and Staff object.
@@ -635,6 +873,32 @@ def refine_anomalous_staffs(
         best_score = base_score
         best_syms = updated[key]
         best_spec_name: str | None = None
+        best_prepared: tuple[NDArray, Staff, PointMapping] | None = (
+            prepared_base.get(key) if prepared_base is not None else None
+        )
+
+        def _score_candidate(
+            cand_syms: list[EncodedSymbol],
+            *,
+            _key: tuple[int, int] = key,
+            _keys: list[tuple[int, int]] = keys,
+            _inherited_len: Fraction | None = inherited_len,
+            _expected: Fraction = expected,
+            _is_grand: bool = staff.is_grandstaff,
+            _idx: int = idx_in_voice,
+        ) -> StaffScore:
+            trial_entries = [
+                (si, pos, cand_syms if (si, pos) == _key else updated[si, pos]) for si, pos in _keys
+            ]
+            trial_measures, _ = _clean_voice_and_split_by_staff(trial_entries, _inherited_len)
+            return score_staff_measures(
+                cand_syms,
+                trial_measures[_key],
+                _expected,
+                _is_grand,
+                is_first_staff_in_voice=(_idx == 0),
+                is_last_staff_in_voice=(_idx == len(_keys) - 1),
+            )
 
         for spec in specs:
             try:
@@ -648,24 +912,42 @@ def refine_anomalous_staffs(
             if not cand_syms:
                 continue
 
-            trial_entries = [
-                (si, pos, cand_syms if (si, pos) == key else updated[si, pos]) for si, pos in keys
-            ]
-            trial_measures, _ = _clean_voice_and_split_by_staff(trial_entries, inherited_len)
-            cand_score = score_staff_measures(
-                cand_syms,
-                trial_measures[key],
-                expected,
-                staff.is_grandstaff,
-                is_first_staff_in_voice=(idx_in_voice == 0),
-                is_last_staff_in_voice=(idx_in_voice == len(keys) - 1),
-            )
+            cand_score = _score_candidate(cand_syms)
             if should_accept_candidate(best_score, cand_score):
                 best_score = cand_score
                 best_syms = cand_syms
                 best_spec_name = spec.name
+                best_prepared = (var_img, var_staff, var_to_page)
                 if best_score.is_clean():
                     break
+
+        if (
+            not best_score.is_clean()
+            and kv_trace_fn is not None
+            and postprocess_fn is not None
+            and best_prepared is not None
+        ):
+            try:
+                kv_syms, kv_score, kv_desc = refine_staff_with_kv_branching(
+                    best_prepared[0],
+                    best_prepared[1],
+                    best_prepared[2],
+                    best_score,
+                    kv_trace_fn,
+                    postprocess_fn,
+                    _score_candidate,
+                )
+            except Exception as exc:
+                eprint(f"KV branching failed on staff {s_flat_idx}: {exc}")
+                kv_syms, kv_score, kv_desc = None, best_score, None
+            if kv_syms is not None and kv_desc is not None:
+                best_syms = kv_syms
+                best_score = kv_score
+                best_spec_name = (
+                    f"{best_spec_name}+kv({kv_desc})"
+                    if best_spec_name is not None
+                    else f"kv({kv_desc})"
+                )
 
         if best_spec_name is not None:
             eprint(
