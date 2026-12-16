@@ -1,7 +1,6 @@
 import itertools
 import math
 from collections import Counter
-from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -22,15 +21,21 @@ from homr.staff_parsing_tromr import (
 )
 from homr.staff_regions import StaffRegions
 from homr.staff_tta import (
+    _BEAM_MARGIN_THRESHOLD,
+    _BEAM_MAX_COMPLETED,
+    _BEAM_MIN_ALT_PROB,
+    _BEAM_WIDTH,
+    _KV_BARLINE_X_TOLERANCE_PX,
     _KV_MAX_SNAPSHOTS,
     _KV_MIN_ALT_PROB,
     _KV_SNAPSHOT_MARGIN_THRESHOLD,
+    KvTraceSession,
     is_rhythmic_branch_token,
     refine_anomalous_staffs,
 )
-from homr.system_repair import _layout
+from homr.system_repair import _layout, find_missed_grandstaff_merges
 from homr.transformer.configs import Config, default_config
-from homr.transformer.decoder_inference import DecoderSnapshot, DecodeTraceStep
+from homr.transformer.decoder_inference import DecoderSnapshot
 from homr.transformer.vocabulary import EncodedSymbol, remove_duplicated_symbols
 from homr.triplet_restoration import restore_unmarked_triplets
 from homr.type_definitions import NDArray
@@ -506,6 +511,72 @@ def parse_staffs(
             raw_results[staff_index, pos] = result_staff
             prepared_base[staff_index, pos] = (staff_image, transformed_staff, staff_to_page)
 
+    if selected_staff < 0 and raw_results:
+        merges = find_missed_grandstaff_merges(staffs, raw_results)
+        if merges:
+            from homr.staff_relations import _merge_grand_staff  # noqa: PLC0415
+
+            merge_by_start = dict(merges)
+            new_staffs: list[MultiStaff] = []
+            reparse_targets: list[int] = []
+            old_to_new: dict[tuple[int, int], tuple[int, int]] = {}
+            si = 0
+            while si < len(staffs):
+                if si in merge_by_start:
+                    end = merge_by_start[si]
+                    if end == si + 1:
+                        upper, lower = staffs[si].staffs[0], staffs[si].staffs[1]
+                        sep_after = staffs[si].separate_after
+                    else:
+                        upper, lower = staffs[si].staffs[0], staffs[si + 1].staffs[0]
+                        sep_after = staffs[si + 1].separate_after
+                    merged_staff = _merge_grand_staff(upper, lower)
+                    new_si = len(new_staffs)
+                    new_staffs.append(
+                        MultiStaff([merged_staff], [], certain=False, separate_after=sep_after)
+                    )
+                    reparse_targets.append(new_si)
+                    si = end
+                else:
+                    new_si = len(new_staffs)
+                    new_staffs.append(staffs[si])
+                    for pos in range(len(staffs[si].staffs)):
+                        old_to_new[si, pos] = (new_si, pos)
+                    si += 1
+
+            eprint(
+                f"Repaired {len(reparse_targets)} missed grand-staff brace(s) via clef confirmation"
+            )
+            new_raw: dict[tuple[int, int], list[EncodedSymbol]] = {}
+            new_prep: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
+            for old_key, new_key in old_to_new.items():
+                if old_key in raw_results:
+                    new_raw[new_key] = raw_results[old_key]
+                if old_key in prepared_base:
+                    new_prep[new_key] = prepared_base[old_key]
+            staffs = new_staffs
+            regions = StaffRegions(staffs)
+            for new_si in reparse_targets:
+                merged_staff = staffs[new_si].staffs[0]
+                staff_image, transformed_staff, staff_to_page = prepare_staff_image(
+                    debug, i, merged_staff, image, regions=regions
+                )
+                result_staff = _recognize_prepared_staff(
+                    debug,
+                    i,
+                    staff_image,
+                    transformed_staff,
+                    staff_to_page,
+                    config,
+                    page_to_input_image,
+                )
+                i += 1
+                if len(result_staff) > 0:
+                    new_raw[new_si, 0] = result_staff
+                    new_prep[new_si, 0] = (staff_image, transformed_staff, staff_to_page)
+            raw_results = new_raw
+            prepared_base = new_prep
+
     parts = [tuple(range(len(row.staffs))) for row in staffs]
     if len({len(staff.staffs) for staff in staffs}) > 1:
         # The voices are read across systems, a system with fewer staffs hides some
@@ -527,29 +598,37 @@ def parse_staffs(
 
     if enable_tta and selected_staff < 0 and raw_results:
 
-        def _kv_trace(
-            staff_img: NDArray,
-        ) -> tuple[
-            list[EncodedSymbol],
-            list[DecodeTraceStep],
-            dict[int, DecoderSnapshot],
-            Callable[[DecoderSnapshot, int, int | None], list[EncodedSymbol]],
-        ]:
+        def _kv_trace(staff_img: NDArray) -> KvTraceSession:
             model = get_inference(config)
             context = model.encode_context(staff_img)
+            bar_starts: dict[int, DecoderSnapshot] = {}
             syms, trace, snaps = model.decoder.generate_with_trace(
                 context,
                 snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
                 min_alt_prob=_KV_MIN_ALT_PROB,
                 max_snapshots=_KV_MAX_SNAPSHOTS,
                 eligible_token_fn=is_rhythmic_branch_token,
+                bar_start_snapshots=bar_starts,
             )
-            return (
-                syms,
-                trace,
-                snaps,
-                lambda snap, forced_id, stop_bars: model.decoder.branch_from_snapshot(
+            return KvTraceSession(
+                raw_symbols=syms,
+                trace=trace,
+                snapshots=snaps,
+                branch_fn=lambda snap, forced_id, stop_bars: model.decoder.branch_from_snapshot(
                     snap, forced_id, context=context, stop_after_barlines=stop_bars
+                ),
+                bar_start_snapshots=bar_starts,
+                beam_bar_fn=lambda snap, max_steps, orig_x: model.decoder.beam_search_bar(
+                    snap,
+                    context=context,
+                    beam_width=_BEAM_WIDTH,
+                    max_steps=max_steps,
+                    max_completed=_BEAM_MAX_COMPLETED,
+                    branch_margin_threshold=_BEAM_MARGIN_THRESHOLD,
+                    min_alt_prob=_BEAM_MIN_ALT_PROB,
+                    eligible_token_fn=is_rhythmic_branch_token,
+                    expected_barline_x=orig_x,
+                    barline_x_tol=_KV_BARLINE_X_TOLERANCE_PX,
                 ),
             )
 

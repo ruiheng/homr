@@ -8,6 +8,7 @@ from homr.model import MultiStaff, Staff, StaffPoint
 from homr.music_xml.tokens import SymbolChord, _split_measures, split_mixed_chords
 from homr.staff_regions import StaffRegions
 from homr.staff_tta import (
+    KvTraceSession,
     StaffScore,
     StaffTtaSpec,
     is_rhythmic_branch_token,
@@ -560,6 +561,131 @@ class TestKvBranching(unittest.TestCase):
         )
         self.assertEqual(kv_calls, 0)
         self.assertEqual(out[1, 0], fixed_s1)
+
+    def test_single_bar_beam_search_recovers_multi_error_bar_after_1step_fails(self) -> None:
+        header = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+        ]
+        # Bar 0: TWO simultaneous rhythm errors (2 quarters misread as 2 eighths -> 3/4).
+        bar0_bad = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_8", "note_8"], ["note_4"] * 4), 400.0
+        )
+        bar1_clean = _with_barline_x(_make_bar(["note_4"] * 4, ["note_4"] * 4), 800.0)
+        raw_syms = header + bar0_bad + bar1_clean
+        bar0_good = _with_barline_x(_make_bar(["note_4"] * 4, ["note_4"] * 4), 402.0)
+
+        st0 = len(header) + 2
+        st1 = len(header) + 4
+        trace = [DecodeTraceStep(i, s.rhythm, s.position, 0.99, ()) for i, s in enumerate(raw_syms)]
+        trace[st0] = DecodeTraceStep(
+            st0, "note_8", "upper", 0.20, (RhythmCandidate(10, "note_4", 0.30),)
+        )
+        trace[st1] = DecodeTraceStep(
+            st1, "note_8", "upper", 0.25, (RhythmCandidate(10, "note_4", 0.28),)
+        )
+        snaps = {st: DecoderSnapshot(st, [], raw_syms[:st], (0,) * 5) for st in (st0, st1)}
+        bar_starts = {
+            0: DecoderSnapshot(0, [], [], (1, 0, 0, 0, 0)),
+            len(header) + len(bar0_bad): DecoderSnapshot(
+                len(header) + len(bar0_bad), [], raw_syms[: len(header) + len(bar0_bad)], (0,) * 5
+            ),
+        }
+        beam_calls: list[tuple[int, float | None]] = []
+
+        # 1-step branch only fixes ONE of the two eighths (still bad: 3.5/4), so Phase B1 rejects.
+        bar0_half_fixed = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_4", "note_8"], ["note_4"] * 4), 400.0
+        )
+
+        def fake_branch(
+            _snap: DecoderSnapshot, _fid: int, _stop: int | None
+        ) -> list[EncodedSymbol]:
+            return header + bar0_half_fixed
+
+        def fake_beam(
+            snap: DecoderSnapshot, _max_steps: int, orig_x: float | None
+        ) -> list[tuple[float, list[EncodedSymbol]]]:
+            beam_calls.append((snap.step, orig_x))
+            return [(-0.05, header + bar0_bad), (-0.12, header + bar0_good)]
+
+        base_score = score_staff_measures(
+            raw_syms, _measures_from(raw_syms), Fraction(1, 1), is_grandstaff=True
+        )
+        fixed, final_score, desc = refine_staff_with_kv_branching(
+            np.full((256, 1280), 255, dtype=np.uint8),
+            _make_grand_staff(),
+            lambda pt: pt,
+            base_score,
+            lambda _img: KvTraceSession(
+                raw_symbols=raw_syms,
+                trace=trace,
+                snapshots=snaps,
+                branch_fn=fake_branch,
+                bar_start_snapshots=bar_starts,
+                beam_bar_fn=fake_beam,
+            ),
+            lambda syms, _img, _st, _tp: syms,
+            lambda syms: score_staff_measures(
+                syms, _measures_from(syms), Fraction(1, 1), is_grandstaff=True
+            ),
+        )
+        self.assertIsNotNone(fixed)
+        self.assertTrue(final_score.is_clean())
+        self.assertEqual(desc, "beam:b0")
+        self.assertEqual(beam_calls, [(0, 400.0)])
+
+    def test_single_bar_beam_search_skipped_when_1step_kv_already_cleans_staff(self) -> None:
+        header = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+        ]
+        bar0_bad = _with_barline_x(
+            _make_bar(["note_4", "note_4", "note_4", "note_8"], ["note_4"] * 4), 400.0
+        )
+        bar0_good = _with_barline_x(_make_bar(["note_4"] * 4, ["note_4"] * 4), 400.0)
+        raw_syms = header + bar0_bad
+        st0 = len(header) + 6
+        trace = [DecodeTraceStep(i, s.rhythm, s.position, 0.99, ()) for i, s in enumerate(raw_syms)]
+        trace[st0] = DecodeTraceStep(
+            st0, "note_8", "upper", 0.20, (RhythmCandidate(10, "note_4", 0.30),)
+        )
+        beam_called = False
+
+        def fake_beam(
+            _snap: DecoderSnapshot, _max_steps: int, _orig_x: float | None
+        ) -> list[tuple[float, list[EncodedSymbol]]]:
+            nonlocal beam_called
+            beam_called = True
+            return []
+
+        base_score = score_staff_measures(
+            raw_syms, _measures_from(raw_syms), Fraction(1, 1), is_grandstaff=True
+        )
+        fixed, final_score, desc = refine_staff_with_kv_branching(
+            np.full((256, 1280), 255, dtype=np.uint8),
+            _make_grand_staff(),
+            lambda pt: pt,
+            base_score,
+            lambda _img: KvTraceSession(
+                raw_symbols=raw_syms,
+                trace=trace,
+                snapshots={st0: DecoderSnapshot(st0, [], raw_syms[:st0], (0,) * 5)},
+                branch_fn=lambda _s, _f, _b: header + bar0_good,
+                bar_start_snapshots={0: DecoderSnapshot(0, [], [], (1, 0, 0, 0, 0))},
+                beam_bar_fn=fake_beam,
+            ),
+            lambda syms, _img, _st, _tp: syms,
+            lambda syms: score_staff_measures(
+                syms, _measures_from(syms), Fraction(1, 1), is_grandstaff=True
+            ),
+        )
+        self.assertIsNotNone(fixed)
+        self.assertTrue(final_score.is_clean())
+        self.assertFalse(beam_called)
+        self.assertEqual(desc, f"s{st0}:note_8->note_4")
 
 
 if __name__ == "__main__":

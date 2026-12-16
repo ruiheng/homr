@@ -6,6 +6,7 @@ from homr.system_repair import (
     _common_layout,
     _ensure_same_number_of_staffs,
     _unify_grand_staffs,
+    find_missed_grandstaff_merges,
 )
 from homr.transformer.vocabulary import EncodedSymbol
 from training.transformer.training_vocabulary import read_token_lines
@@ -446,3 +447,63 @@ timeSignature/4 . . . . ."""
 
         right_hand = [s.rhythm for s in result if s.position == "upper" and "note" in s.rhythm]
         self.assertEqual(["note_12"] * 9, right_hand)
+
+    def test_find_missed_grandstaff_merges_repairs_g2_f4_pair_and_skips_ossia_and_vocals(
+        self,
+    ) -> None:
+        def wide_staff(top: float, unit: float = 10.0, width: float = 1000.0) -> Staff:
+            return Staff([
+                StaffPoint(100.0, [top + unit * i for i in range(5)], 0),
+                StaffPoint(100.0 + width, [top + unit * i for i in range(5)], 0),
+            ])
+
+        grand1 = wide_staff(100.0).merge(wide_staff(200.0))  # gap=60 (6 units)
+        grand2 = wide_staff(400.0).merge(wide_staff(500.0))
+        # Missed brace with wide ledger-line gap = 100 (10 units > 1.5*6, <= 2.0*6)
+        u_missed = wide_staff(700.0)
+        l_missed = wide_staff(840.0)
+        staffs = [
+            MultiStaff([grand1], []),
+            MultiStaff([grand2], []),
+            MultiStaff([u_missed], []),
+            MultiStaff([l_missed], []),
+        ]
+        raw = {
+            (0, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("clef_F4")],
+            (1, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("clef_F4")],
+            (2, 0): [EncodedSymbol("clef_G2")],
+            (3, 0): [EncodedSymbol("clef_F4")],
+        }
+        self.assertEqual([(2, 4)], find_missed_grandstaff_merges(staffs, raw))
+
+        # Same-clef vocal pair (G2, G2) must NOT be merged.
+        raw_vocal = dict(raw)
+        raw_vocal[3, 0] = [EncodedSymbol("clef_G2")]
+        self.assertEqual([], find_missed_grandstaff_merges(staffs, raw_vocal))
+
+        # Miniature ossia pair (unit=6.5 < 0.8*10) must NOT be merged.
+        ossia_staffs = [
+            MultiStaff([grand1], []),
+            MultiStaff([grand2], []),
+            MultiStaff([wide_staff(700.0, unit=6.5)], []),
+            MultiStaff([wide_staff(780.0, unit=6.5)], []),
+        ]
+        self.assertEqual([], find_missed_grandstaff_merges(ossia_staffs, raw))
+
+    def test_find_missed_grandstaff_merges_repairs_unmerged_two_staff_row(self) -> None:
+        def wide_staff(top: float) -> Staff:
+            return Staff([
+                StaffPoint(100.0, [top + 10.0 * i for i in range(5)], 0),
+                StaffPoint(1100.0, [top + 10.0 * i for i in range(5)], 0),
+            ])
+
+        staffs = [
+            MultiStaff([wide_staff(100.0).merge(wide_staff(200.0))], []),
+            MultiStaff([wide_staff(400.0), wide_staff(500.0)], [], certain=True),
+        ]
+        raw = {
+            (0, 0): [EncodedSymbol("clef_G2"), EncodedSymbol("clef_F4")],
+            (1, 0): [EncodedSymbol("clef_G2")],
+            (1, 1): [EncodedSymbol("clef_F4")],
+        }
+        self.assertEqual([(1, 2)], find_missed_grandstaff_merges(staffs, raw))

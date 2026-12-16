@@ -10,6 +10,7 @@ from homr import constants
 from homr.debug import Debug
 from homr.model import MultiStaff, Staff
 from homr.simple_logging import eprint
+from homr.transformer.vocabulary import EncodedSymbol
 
 
 def _flatten_staffs(staffs: list[MultiStaff]) -> list[Staff]:
@@ -406,3 +407,144 @@ def repair_systems(debug: Debug, staffs: list[MultiStaff]) -> list[MultiStaff]:
     eprint("Systems after the repair of the layout:", [len(staff.staffs) for staff in staffs])
     debug.write_bounding_boxes_alternating_colors("systems", staffs)
     return staffs
+
+
+def _intra_staff_unit_size(staff: Staff) -> float:
+    """Median distance between adjacent lines within a single 5-line staff."""
+    lines = constants.number_of_lines_on_a_staff
+    diffs: list[float] = []
+    for point in staff.grid:
+        y = point.y
+        if len(y) >= lines and len(y) % lines == 0:
+            for start in range(0, len(y), lines):
+                diffs.extend(float(d) for d in np.diff(y[start : start + lines]))
+        elif len(y) > 1:
+            diffs.extend(float(d) for d in np.diff(y))
+    return float(np.median(diffs)) if diffs else float(staff.average_unit_size)
+
+
+def _leading_clefs_of(symbols: list[EncodedSymbol]) -> tuple[str, ...]:
+    clefs: list[str] = []
+    for sym in symbols:
+        if sym.rhythm.startswith(("note", "rest", "measureRest")) or "barline" in sym.rhythm:
+            break
+        if sym.rhythm.startswith("clef"):
+            clefs.append(sym.rhythm)
+    return tuple(clefs)
+
+
+def _horizontal_overlap_ratio(upper: Staff, lower: Staff) -> float:
+    u_w = upper.max_x - upper.min_x
+    l_w = lower.max_x - lower.min_x
+    max_w = max(u_w, l_w)
+    if max_w <= 0:
+        return 0.0
+    overlap = min(upper.max_x, lower.max_x) - max(upper.min_x, lower.min_x)
+    return max(0.0, overlap / max_w)
+
+
+def find_missed_grandstaff_merges(
+    staffs: list[MultiStaff],
+    raw_results: dict[tuple[int, int], list[EncodedSymbol]],
+) -> list[tuple[int, int]]:
+    """Detect lone single-staff pairs that are grand staffs whose brace was missed.
+
+    Runs after initial TrOMR decoding so leading clefs ``(clef_G2, clef_F4)`` can
+    confirm grand-staff pairing where pre-decode geometry alone was ambiguous (e.g.,
+    wide ledger-line inter-staff gaps > 1.5x median or consecutive missed braces on
+    tightly spaced pages). Miniature ossia staffs (unit size < 0.8x main grand staffs)
+    and same-clef vocal pairs are strictly excluded.
+
+    Returns a list of ``(start_row_idx, end_row_idx_exclusive)`` row ranges to merge
+    into a single grand-staff ``MultiStaff``:
+    - ``(r, r + 1)``: an unmerged 2-staff row ``(False, False)``;
+    - ``(r, r + 2)``: two adjacent single-staff rows ``(False,)`` and ``(False,)``.
+    """
+    grand_rows = [
+        (si, row.staffs[0])
+        for si, row in enumerate(staffs)
+        if _layout(row) == (True,) and len(row.staffs) == 1
+    ]
+    if not grand_rows:
+        return []
+    # Require the existing grand staffs to actually exhibit standard (G2, F4) clefs
+    # (or at least one grand staff with distinct upper/lower clefs G2+F4).
+    has_g2_f4_grand = any(
+        _leading_clefs_of(raw_results.get((si, 0), [])) == ("clef_G2", "clef_F4")
+        for si, _ in grand_rows
+    )
+    if not has_g2_f4_grand:
+        return []
+
+    lines = constants.number_of_lines_on_a_staff
+    ref_units = [_intra_staff_unit_size(s) for _, s in grand_rows]
+    ref_unit = float(np.median(ref_units))
+    if ref_unit <= 0:
+        return []
+
+    grand_gaps = [
+        (point.y[lines] - point.y[lines - 1]) / ref_unit
+        for _, s in grand_rows
+        for point in s.grid
+        if len(point.y) == 2 * lines
+    ]
+    if not grand_gaps:
+        return []
+    max_norm_gap = 2.0 * float(np.median(grand_gaps))
+
+    def _pair_matches(
+        upper: Staff, u_key: tuple[int, int], lower: Staff, l_key: tuple[int, int]
+    ) -> float | None:
+        if upper.is_grandstaff or lower.is_grandstaff:
+            return None
+        if _leading_clefs_of(raw_results.get(u_key, [])) != ("clef_G2",):
+            return None
+        if _leading_clefs_of(raw_results.get(l_key, [])) != ("clef_F4",):
+            return None
+        u_unit = _intra_staff_unit_size(upper)
+        l_unit = _intra_staff_unit_size(lower)
+        if not (0.80 * ref_unit <= u_unit <= 1.25 * ref_unit):  # noqa: PLR2004
+            return None
+        if not (0.80 * ref_unit <= l_unit <= 1.25 * ref_unit):  # noqa: PLR2004
+            return None
+        if _horizontal_overlap_ratio(upper, lower) < 0.80:  # noqa: PLR2004
+            return None
+        gap = _vertical_gap(upper, lower)
+        if gap is None or gap <= 0:
+            return None
+        if gap / min(u_unit, l_unit) > max_norm_gap:
+            return None
+        return gap
+
+    merges: list[tuple[int, int]] = []
+    i = 0
+    while i < len(staffs):
+        row = staffs[i]
+        lay = _layout(row)
+        if lay == (False, False):
+            if _pair_matches(row.staffs[0], (i, 0), row.staffs[1], (i, 1)) is not None:
+                merges.append((i, i + 1))
+            i += 1
+            continue
+        if lay == (False,) and i + 1 < len(staffs) and _layout(staffs[i + 1]) == (False,):
+            gap = _pair_matches(row.staffs[0], (i, 0), staffs[i + 1].staffs[0], (i + 1, 0))
+            if gap is not None:
+                # If another lone single staff sits immediately below, require this pair
+                # to be strictly closer than the inter-system gap below it.
+                tight_ok = True
+                if i + 2 < len(staffs) and _layout(staffs[i + 2]) == (False,):
+                    next_gap = _vertical_gap(staffs[i + 1].staffs[0], staffs[i + 2].staffs[0])
+                    if next_gap is not None and gap >= next_gap:
+                        tight_ok = False
+                if tight_ok:
+                    merges.append((i, i + 2))
+                    i += 2
+                    continue
+        i += 1
+
+    # Guard: only repair when grand staffs + repaired pairs form at least half of all
+    # resulting systems (avoids touching multi-instrument scores with mixed layouts).
+    resulting_systems = len(staffs) - sum(end - start - 1 for start, end in merges)
+    if not merges or (len(grand_rows) + len(merges)) * 2 < resulting_systems:
+        return []
+    return merges

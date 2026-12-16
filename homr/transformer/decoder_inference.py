@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -278,6 +279,7 @@ class ScoreDecoder:
         min_alt_prob: float = 0.06,
         max_snapshots: int = 16,
         eligible_token_fn: Callable[[str], bool] | None = None,
+        bar_start_snapshots: dict[int, DecoderSnapshot] | None = None,
     ) -> tuple[list[EncodedSymbol], list[DecodeTraceStep], dict[int, DecoderSnapshot]]:
         """Greedy decode recording per-step rhythm confidence and bounded KV snapshots."""
         cache_init, kv_input_names, kv_output_names = self.init_cache()
@@ -297,6 +299,15 @@ class ScoreDecoder:
             # reference to the current OrtValue list until the step completes.
             pre_cache: list[Any] = cache
             pre_tokens = last_tokens
+            if bar_start_snapshots is not None and (
+                step == 0 or (symbols and is_barline_or_repeat(symbols[-1]))
+            ):
+                bar_start_snapshots[step] = DecoderSnapshot(
+                    step=step,
+                    cache=[c.numpy().copy() for c in pre_cache],
+                    prefix_symbols=list(symbols),
+                    last_tokens=pre_tokens,
+                )
             ctx = context if step == 0 else context_reduced
             cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
                 step, last_tokens, ctx, cache, kv_input_names, output_names
@@ -434,6 +445,130 @@ class ScoreDecoder:
             last_tokens = (r_next, p_next, l_next, a_next, s_next)
 
         return symbols
+
+    def beam_search_bar(
+        self,
+        snapshot: DecoderSnapshot,
+        *,
+        context: NDArray,
+        beam_width: int = 4,
+        max_steps: int = 56,
+        max_completed: int = 6,
+        branch_margin_threshold: float = 0.70,
+        min_alt_prob: float = 0.08,
+        max_alts_per_step: int = 2,
+        eligible_token_fn: Callable[[str], bool] | None = None,
+        expected_barline_x: float | None = None,
+        barline_x_tol: float = 40.0,
+    ) -> list[tuple[float, list[EncodedSymbol]]]:
+        """Constrained beam search for one musical bar starting at `snapshot`.
+
+        Expands only low-confidence rhythmic tokens (passing `eligible_token_fn`),
+        stops each hypothesis at its closing barline (enforcing `expected_barline_x`
+        alignment when present), and returns completed bar slices sorted by
+        length-normalized rhythm log-probability descending.
+        """
+        if beam_width <= 0 or max_steps <= 0:
+            return []
+        _, kv_input_names, kv_output_names = self.init_cache()
+        output_names = self.output_names + kv_output_names
+        context_reduced = context[:, :1]
+        init_cache: list[Any] = [
+            ort.OrtValue.ortvalue_from_numpy(arr, self.device, self.device_id)
+            for arr in snapshot.cache
+        ]
+        # Beam state: (cum_log_prob, last_tokens, cache, bar_symbols)
+        active: list[
+            tuple[float, tuple[int, int, int, int, int], list[Any], list[EncodedSymbol]]
+        ] = [(0.0, snapshot.last_tokens, init_cache, [])]
+        completed: list[tuple[float, list[EncodedSymbol]]] = []
+        end_step = min(self.max_seq_len, snapshot.step + max_steps)
+
+        for step in range(snapshot.step, end_step):
+            if not active or len(completed) >= max_completed:
+                break
+            ctx = context if step == 0 else context_reduced
+            next_active: list[
+                tuple[float, tuple[int, int, int, int, int], list[Any], list[EncodedSymbol]]
+            ] = []
+
+            for cum_lp, last_tokens, cache, bar_syms in active:
+                next_cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
+                    step, last_tokens, ctx, cache, kv_input_names, output_names
+                )
+                top_k = _top_k_probs(r_log, k=1 + max_alts_per_step)
+                top1_id, top1_prob = top_k[0]
+                top2_prob = top_k[1][1] if len(top_k) > 1 else 0.0
+                margin = top1_prob - top2_prob
+
+                candidates: list[tuple[int, float]] = [(top1_id, top1_prob)]
+                if top1_id != self.eos_token and margin < branch_margin_threshold:
+                    top1_tok = self.inv_rhythm_vocab[top1_id]
+                    if eligible_token_fn is None or eligible_token_fn(top1_tok):
+                        for alt_id, alt_prob in top_k[1:]:
+                            if alt_id == self.eos_token or alt_prob < min_alt_prob:
+                                continue
+                            alt_tok = self.inv_rhythm_vocab[alt_id]
+                            if eligible_token_fn is None or eligible_token_fn(alt_tok):
+                                candidates.append((alt_id, alt_prob))
+
+                p_next = int(np.argmax(p_log))
+                l_next = int(np.argmax(l_log))
+                a_next = int(np.argmax(a_log))
+                s_next = int(np.argmax(s_log))
+                pos_next = int(np.argmax(pos_log))
+                pitch_tok = self.inv_pitch_vocab[p_next]
+                lift_tok = self.inv_lift_vocab[l_next]
+                art_tok = self.inv_articulation_vocab[a_next]
+                slur_tok = self.inv_slur_vocab[s_next]
+                pos_tok = self.inv_position_vocab[pos_next]
+                attn_coords: Any = attn
+
+                for r_next, r_prob in candidates:
+                    step_lp = cum_lp + math.log(max(r_prob, 1e-12))
+                    if r_next == self.eos_token:
+                        if expected_barline_x is None and bar_syms:
+                            completed.append((step_lp / len(bar_syms), list(bar_syms)))
+                        continue
+
+                    sym = EncodedSymbol(
+                        rhythm=self.inv_rhythm_vocab[r_next],
+                        pitch=pitch_tok,
+                        lift=lift_tok,
+                        articulation=art_tok,
+                        slur=slur_tok,
+                        position=pos_tok,
+                        coordinates=attn_coords,
+                    )
+                    new_bar_syms = [*bar_syms, sym]
+                    if is_barline_or_repeat(sym):
+                        # Must contain at least one note/rest before closing the bar.
+                        if any(
+                            s.rhythm.startswith(("note", "rest", "measureRest"))
+                            for s in new_bar_syms
+                        ):
+                            x_ok = True
+                            if expected_barline_x is not None and sym.coordinates is not None:
+                                coords = np.asarray(sym.coordinates, dtype=np.float64).reshape(-1)
+                                if len(coords) >= 1 and not np.isnan(coords[0]):
+                                    if abs(float(coords[0]) - expected_barline_x) > barline_x_tol:
+                                        x_ok = False
+                            if x_ok:
+                                completed.append((step_lp / len(new_bar_syms), new_bar_syms))
+                        continue
+
+                    next_active.append((
+                        step_lp,
+                        (r_next, p_next, l_next, a_next, s_next),
+                        next_cache,
+                        new_bar_syms,
+                    ))
+
+            next_active.sort(key=lambda item: item[0], reverse=True)
+            active = next_active[:beam_width]
+
+        completed.sort(key=lambda item: item[0], reverse=True)
+        return completed[:max_completed]
 
     def init_cache(self, cache_len: int = 0) -> tuple[list[NDArray], list[str], list[str]]:
         cache = []

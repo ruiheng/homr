@@ -12,7 +12,7 @@ clefs, dual-staff preservation) and strictly reduces anomalies.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 
 import cv2
@@ -57,6 +57,13 @@ _KV_MAX_SNAPSHOTS = 16
 _KV_MAX_BRANCHES_PER_STAFF = 6
 _KV_MAX_BRANCHES_PER_BAR = 3
 _KV_BARLINE_X_TOLERANCE_PX = 40.0
+_BEAM_MAX_BARS_PER_STAFF = 2
+_BEAM_MAX_ORIG_BAR_LEN = 48
+_BEAM_WIDTH = 4
+_BEAM_MAX_COMPLETED = 6
+_BEAM_MARGIN_THRESHOLD = 0.70
+_BEAM_MIN_ALT_PROB = 0.08
+_BEAM_MIN_AMBIGUOUS_STEPS = 1
 
 
 @dataclass(frozen=True)
@@ -580,9 +587,28 @@ RecognizeStaffFn = Callable[
     list[EncodedSymbol],
 ]
 
+BeamBarFn = Callable[
+    [DecoderSnapshot, int, float | None],
+    list[tuple[float, list[EncodedSymbol]]],
+]
+
+
+@dataclass
+class KvTraceSession:
+    """One traced greedy pass with KV snapshots for 1-step branching and bar beam search."""
+
+    raw_symbols: list[EncodedSymbol]
+    trace: list[DecodeTraceStep]
+    snapshots: dict[int, DecoderSnapshot]
+    branch_fn: Callable[[DecoderSnapshot, int, int | None], list[EncodedSymbol]]
+    bar_start_snapshots: dict[int, DecoderSnapshot] = field(default_factory=dict)
+    beam_bar_fn: BeamBarFn | None = None
+
+
 KvTraceFn = Callable[
     [NDArray],
-    tuple[
+    KvTraceSession
+    | tuple[
         list[EncodedSymbol],
         list[DecodeTraceStep],
         dict[int, DecoderSnapshot],
@@ -657,13 +683,26 @@ def refine_staff_with_kv_branching(
     *,
     max_branches: int = _KV_MAX_BRANCHES_PER_STAFF,
     max_branches_per_bar: int = _KV_MAX_BRANCHES_PER_BAR,
+    max_beam_bars: int = _BEAM_MAX_BARS_PER_STAFF,
 ) -> tuple[list[EncodedSymbol] | None, StaffScore, str | None]:
     """Explore low-confidence rhythmic decoder branches inside anomalous bars only."""
-    if base_score.is_clean() or max_branches <= 0:
+    if base_score.is_clean() or (max_branches <= 0 and max_beam_bars <= 0):
         return None, base_score, None
 
-    raw_syms, trace, snapshots, branch_fn = kv_trace_fn(staff_img)
-    if not raw_syms or not snapshots:
+    trace_res = kv_trace_fn(staff_img)
+    if isinstance(trace_res, KvTraceSession):
+        raw_syms = trace_res.raw_symbols
+        trace = trace_res.trace
+        snapshots = trace_res.snapshots
+        branch_fn = trace_res.branch_fn
+        bar_start_snapshots = trace_res.bar_start_snapshots
+        beam_bar_fn = trace_res.beam_bar_fn
+    else:
+        raw_syms, trace, snapshots, branch_fn = trace_res
+        bar_start_snapshots = {}
+        beam_bar_fn = None
+
+    if not raw_syms or (not snapshots and not bar_start_snapshots):
         return None, base_score, None
 
     spans = _raw_musical_bar_spans(raw_syms)
@@ -754,6 +793,64 @@ def refine_staff_with_kv_branching(
                         else:
                             # Full-tail replacement invalidated raw spans; stop further splices.
                             return best_syms, best_score, "+".join(best_desc)
+                        if bar_idx not in best_score.anomalous_bars or best_score.is_clean():
+                            break
+
+        # Phase B2: Constrained single-bar beam search for bars still anomalous after
+        # 1-step KV branching (handles >=2 simultaneous rhythmic errors in one bar).
+        if (
+            beam_bar_fn is not None
+            and max_beam_bars > 0
+            and not best_score.is_clean()
+            and best_score.anomalous_bars
+        ):
+            beam_bars_used = 0
+            for bar_idx in list(best_score.anomalous_bars):
+                if beam_bars_used >= max_beam_bars or best_score.is_clean():
+                    break
+                if bar_idx >= len(spans) or bar_idx not in best_score.anomalous_bars:
+                    continue
+                b_start, b_end, orig_bar_x = spans[bar_idx]
+                orig_bar_len = b_end - b_start + 1
+                if orig_bar_len > _BEAM_MAX_ORIG_BAR_LEN:
+                    continue
+                start_snap = bar_start_snapshots.get(b_start)
+                if start_snap is None:
+                    continue
+                # Skip beam search if the bar has no low-confidence rhythmic steps at all.
+                amb_steps = sum(
+                    1
+                    for tr in trace[b_start : b_end + 1]
+                    if tr.margin < _BEAM_MARGIN_THRESHOLD
+                    and is_rhythmic_branch_token(tr.rhythm)
+                    and any(
+                        is_rhythmic_branch_token(a.rhythm) and a.prob >= _BEAM_MIN_ALT_PROB
+                        for a in tr.alternatives
+                    )
+                )
+                if amb_steps < _BEAM_MIN_AMBIGUOUS_STEPS:
+                    continue
+                beam_bars_used += 1
+                orig_sig = [(s.rhythm, s.pitch, s.position) for s in raw_syms[b_start : b_end + 1]]
+                max_steps = min(max(orig_bar_len + 10, 24), 56)
+                hyps = beam_bar_fn(start_snap, max_steps, orig_bar_x)
+                for _avg_lp, hyp_bar in hyps:
+                    if not hyp_bar:
+                        continue
+                    if [(s.rhythm, s.pitch, s.position) for s in hyp_bar] == orig_sig:
+                        continue
+                    trial_overrides = dict(committed_bars)
+                    trial_overrides[bar_idx] = hyp_bar
+                    cand_raw = _assemble_spliced_symbols(raw_syms, spans, trial_overrides)
+                    processed = postprocess_fn(
+                        cand_raw, staff_img, transformed_staff, staff_to_page
+                    )
+                    cand_score = score_candidate_fn(processed)
+                    if should_accept_candidate(best_score, cand_score):
+                        best_score = cand_score
+                        best_syms = processed
+                        committed_bars[bar_idx] = hyp_bar
+                        best_desc.append(f"beam:b{bar_idx}")
                         if bar_idx not in best_score.anomalous_bars or best_score.is_clean():
                             break
     else:
