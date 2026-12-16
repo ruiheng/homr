@@ -1,6 +1,7 @@
 import unittest
 from fractions import Fraction
 
+from homr.music_xml.tokens import group_into_chords
 from homr.transformer.vocabulary import EncodedSymbol, _fix_over_eager_tuplets, sort_token_chords
 from homr.triplet_restoration import (
     _expected_measure_lengths,
@@ -607,4 +608,117 @@ barline . . . . ."""
         self.assertEqual(
             _rhythms(res_two, "lower"),
             ["note_4"] * 6 + (["note_4"] + ["note_12"] * 6) * 2,
+        )
+
+    def test_set_start_times_never_injects_forward_inside_open_tuplet(self) -> None:
+        """Cross-voice sync must not push a mid-tuplet note forward when the voice has slack."""
+        header_98 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature9/8 . . . . ."""
+        # Upper has a 3-note 8th triplet (3/12 = 1/4) + 2 plain 8ths (total 1/2 < 9/8 slack).
+        # Lower has quarter rest (1/4) then 8th rest synced with the 3rd triplet note:
+        # without the open-tuplet guard, D4 would be pushed from 2/12 to 3/12 (forward 1/12).
+        bar = """note_12 G4 _ _ _ upper&rest_4 _ _ _ _ lower
+note_12 E4 _ _ _ upper
+note_12 D4 _ _ _ upper&rest_8 _ _ _ _ lower
+rest_8 _ _ _ _ upper&note_8 A3 _ _ _ lower
+rest_8 _ _ _ _ upper&note_8 B3 _ _ _ lower
+barline . . . . ."""
+        groups = group_into_chords(_voice(header_98, bar), expected_length=Fraction(9, 8))
+        upper_starts = [g.start for g in groups if any(s.position == "upper" for s in g.timed())]
+        self.assertEqual(
+            upper_starts[:3],
+            [Fraction(0), Fraction(1, 12), Fraction(2, 12)],
+        )
+
+    def test_set_start_times_blocks_non_binary_mid_bar_forward_gap(self) -> None:
+        """Binary-aligned mid-bar voice must not be pushed off-grid by a non-binary gap."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        # Upper plays two consecutive 16th triplets (0..1/8, 1/8..2/8). Lower plays plain 16ths
+        # interleaved so clock hits 3/16 (1/8 + 1/16) and 7/48 (non-binary gap 1/48 after 1/8).
+        bar = """note_24 D4 _ _ _ upper&note_16 C3 _ _ _ lower
+note_24 E4 _ _ _ upper
+note_24 F4 _ _ _ upper&note_16 D3 _ _ _ lower
+note_24 G4 _ _ _ upper&note_24 E3 _ _ _ lower
+note_24 A4 _ _ _ upper&note_24 F3 _ _ _ lower
+note_24 B4 _ _ _ upper&note_24 G3 _ _ _ lower
+barline . . . . ."""
+        groups = group_into_chords(_voice(header_44, bar), expected_length=Fraction(1, 1))
+        upper_starts = [g.start for g in groups if any(s.position == "upper" for s in g.timed())]
+        self.assertEqual(
+            upper_starts,
+            [
+                Fraction(0),
+                Fraction(1, 24),
+                Fraction(2, 24),
+                Fraction(3, 24),
+                Fraction(4, 24),
+                Fraction(5, 24),
+            ],
+        )
+
+    def test_fix_over_eager_tuplets_strips_isolated_single_tuplet_runs_and_asymmetric_peers(
+        self,
+    ) -> None:
+        """Disconnected single-note tuplets (3 x 1/12 = 1/4) must be detected as incomplete
+        and never protect an asymmetric peer voice (Bartok No. 118 m.18 regression)."""
+        header_98 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature9/8 . . . . ."""
+        clean_98 = "\n".join(["note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower"] * 9 + [BARLINE])
+        # Upper: 6x note_12 (1/2) + 2x rest_8 (1/4) -> raw=3/4, plain=1 (not 9/8).
+        # Lower: rest_4 + rest_12 + rest_4 + rest_12 + note_12 -> raw=3/4, plain=7/8
+        # (three isolated 1/12 tuplets whose bar sum happens to have power-of-two denom 4).
+        m18 = """note_12 G4 _ _ _ upper&rest_4 _ _ _ _ lower
+note_12 E4 _ _ _ upper
+note_12 D4 _ _ _ upper&rest_12 _ _ _ _ lower
+note_12 C4 _ _ _ upper&rest_4 _ _ _ _ lower
+note_12 B3 _ _ _ upper
+note_12 A3 _ _ _ upper&rest_12 _ _ _ _ lower
+rest_8 _ _ _ _ upper&note_12 B3 _ _ _ lower
+rest_8 _ _ _ _ upper
+barline . . . . ."""
+        chords = sort_token_chords(_voice(header_98, clean_98, clean_98, m18))
+        fixed = _fix_over_eager_tuplets(chords)
+        flat = [s for c in fixed for s in c]
+        self.assertEqual(
+            _rhythms(flat, "upper")[-8:],
+            ["note_8"] * 6 + ["rest_8"] * 2,
+        )
+        self.assertEqual(
+            _rhythms(flat, "lower")[-5:],
+            ["rest_4", "rest_8", "rest_4", "rest_8", "note_8"],
+        )
+
+    def test_restore_quintuplets_strips_orphaned_triplet_prefix_to_hit_expected(self) -> None:
+        """Upgrading 5+5 misclassified note_24 quintuplets strips the orphaned 2-note note_24
+        prefix back to plain 16ths when doing so yields zero breaks and exact bar length."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        clean_44 = "\n".join(["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"] * 4 + [BARLINE])
+        # Beat 1-2a: dotted quarter (3/8) vs dotted quarter (3/8).
+        # Beat 2b: 2x note_24 (should be 2x note_16 = 1/8) vs note_8 (1/8).
+        # Beat 3: 5x note_24 (should be 5x note_20 = 1/4) vs note_4 (1/4).
+        # Beat 4: 5x note_24 (should be 5x note_20 = 1/4) vs note_4 (1/4).
+        m61 = """note_4. A4 _ _ _ upper&note_4. E3 _ _ _ lower
+note_24 E5 _ _ _ upper&note_8 E4 _ _ _ lower
+note_24 F5 _ _ _ upper
+note_24 A5 _ _ _ upper&note_4 E4 _ _ _ lower
+note_24 B5 _ _ _ upper
+note_24 A5 _ _ _ upper
+note_24 F5 _ _ _ upper
+note_24 E5 _ _ _ upper
+note_24 A4 _ _ _ upper&note_4 E4 _ _ _ lower
+note_24 B4 _ _ _ upper
+note_24 A4 _ _ _ upper
+note_24 F4 _ _ _ upper
+note_24 E4 _ _ _ upper
+barline . . . . ."""
+        res = restore_unmarked_triplets(_voice(header_44, clean_44, clean_44, m61))
+        self.assertEqual(
+            _rhythms(res, "upper")[-13:],
+            ["note_4."] + ["note_16"] * 2 + ["note_20"] * 10,
         )

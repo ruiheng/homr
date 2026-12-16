@@ -947,8 +947,34 @@ def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) ->
     return targets
 
 
-def _is_power_of_two(n: int) -> bool:
+def is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
+
+
+_is_power_of_two = is_power_of_two
+
+
+def _has_incomplete_tuplet_run(measure: list[list[EncodedSymbol]], pos: str) -> bool:
+    """Return True if any contiguous tuplet run in `pos` fails to sum to a binary duration."""
+    run_acc = Fraction(0)
+    for chord in measure:
+        syms = [
+            s
+            for s in chord
+            if s.position == pos
+            and s.rhythm.startswith(("note", "rest"))
+            and s.get_duration().fraction > 0
+        ]
+        if not syms:
+            continue
+        shortest = min(syms, key=lambda s: s.get_duration().fraction)
+        if shortest.is_tuplet():
+            run_acc += shortest.get_duration().fraction
+        else:
+            if run_acc > 0 and not is_power_of_two(run_acc.denominator):
+                return True
+            run_acc = Fraction(0)
+    return run_acc > 0 and not is_power_of_two(run_acc.denominator)
 
 
 def _positions_with_spurious_tuplets(
@@ -962,6 +988,7 @@ def _positions_with_spurious_tuplets(
         return set()
     raw_durs = _position_durations(measure, strip_tuplets=False)
     plain_durs = _position_durations(measure, strip_tuplets=True)
+    incomplete_run = {pos: _has_incomplete_tuplet_run(measure, pos) for pos in tuplet_positions}
     bad: set[str] = set()
     for pos in tuplet_positions:
         raw = raw_durs.get(pos, Fraction(0))
@@ -975,18 +1002,32 @@ def _positions_with_spurious_tuplets(
             and d > 0
             and (
                 p2 not in tuplet_positions
-                or plain_durs.get(p2, Fraction(0)) > typical
-                or (plain != typical and plain_durs.get(p2, Fraction(0)) != typical)
+                or (
+                    not incomplete_run.get(p2, False)
+                    and (
+                        plain_durs.get(p2, Fraction(0)) > typical
+                        or (
+                            not incomplete_run[pos]
+                            and plain != typical
+                            and plain_durs.get(p2, Fraction(0)) != typical
+                            and plain == plain_durs.get(p2, Fraction(0))
+                        )
+                    )
+                )
             )
         ]
         aligned_with_peer = (
-            _is_power_of_two(raw.denominator) and bool(other_raw) and raw == max(other_raw)
+            not incomplete_run[pos]
+            and is_power_of_two(raw.denominator)
+            and bool(other_raw)
+            and raw == max(other_raw)
         )
-        # 1. Incomplete/isolated tuplet in this voice (denominator keeps an odd prime factor 3/5/7)
-        #    and stripping tuplets brings it closer to (or not further from) the typical bar length.
-        incomplete_tuplet = not _is_power_of_two(raw.denominator) and abs(plain - typical) <= abs(
-            raw - typical
-        )
+        # 1. Incomplete/isolated tuplet in this voice (whole-bar denominator or any contiguous
+        #    tuplet run keeps an odd prime factor 3/5/7) and stripping tuplets brings it closer
+        #    to (or not further from) the typical bar length.
+        incomplete_tuplet = (not is_power_of_two(raw.denominator) or incomplete_run[pos]) and abs(
+            plain - typical
+        ) <= abs(raw - typical)
         # 2. Voice is shorter than the typical measure length, and stripping tuplets does not
         #    overshoot typical (recovers 3x false triplets such as note_6*3 making 5/4 in 6/4),
         #    unless this voice is already cleanly aligned with a peer voice (e.g., 6/8 half-bar

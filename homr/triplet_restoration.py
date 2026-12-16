@@ -26,6 +26,7 @@ from typing import NamedTuple
 from homr.transformer.vocabulary import (
     EncodedSymbol,
     is_barline_or_repeat,
+    is_power_of_two,
     segment_measures_by_time_signature,
     sort_token_chords,
 )
@@ -629,22 +630,71 @@ def _find_fives(measure: Measure, symbols: list[EncodedSymbol]) -> list[_Quintup
     return sorted(combined.values(), key=lambda item: sorted(item.indices))
 
 
+def _orphaned_triplet_remnants(
+    measure: Measure, symbols: list[EncodedSymbol], quin_indices: frozenset[int]
+) -> dict[int, Fraction]:
+    """
+    Find remaining 3:2 tuplet symbols in voices touched by `quin_indices` whose
+    contiguous 3:2 run becomes incomplete (non-binary sum) once `quin_indices` are
+    retyped to 5:4 quintuplets, mapping them to their plain (tuplet-stripped) durations.
+    """
+    affected_voices = {
+        voice for chord in measure for voice, _, index in chord if index in quin_indices
+    }
+    remnants: dict[int, Fraction] = {}
+    for voice in sorted(affected_voices):
+        run: list[tuple[list[int], Fraction]] = []
+
+        def flush_run(cur: list[tuple[list[int], Fraction]]) -> None:
+            if not cur:
+                return
+            total = sum((d for _, d in cur), Fraction(0))
+            if not is_power_of_two(total.denominator):
+                for idxs, _ in cur:
+                    for idx in idxs:
+                        remnants[idx] = symbols[idx].remove_tuplet().get_duration().fraction
+
+        for chord in measure:
+            v_items = [(dur, idx) for v, dur, idx in chord if v == voice and dur > 0]
+            if not v_items:
+                continue
+            if any(idx in quin_indices for _, idx in v_items):
+                flush_run(run)
+                run = []
+                continue
+            tup_idxs = [
+                idx
+                for _, idx in v_items
+                if (info := _quintuplet_base_value(symbols[idx])) is not None and info[1]
+            ]
+            if len(tup_idxs) == len(v_items):
+                min_dur = min(dur for dur, _ in v_items)
+                run.append((tup_idxs, min_dur))
+            else:
+                flush_run(run)
+                run = []
+        flush_run(run)
+    return remnants
+
+
 def _choose_quintuplets(
     measure: Measure, symbols: list[EncodedSymbol], expected: Fraction | None = None
-) -> list[_QuintupletCandidate]:
+) -> tuple[list[_QuintupletCandidate], frozenset[int]]:
     """
-    Restore 5:4 quintuplets in a broken measure when doing so eliminates ALL breaks
-    in the measure and (when expected length is known) brings affected voices to
-    exact expected duration.
+    Restore 5:4 quintuplets in a broken measure when doing so (together with
+    stripping any 3:2 tuplet remnants orphaned by retyping `note_24 -> note_20`)
+    eliminates ALL breaks in the measure and (when expected length is known)
+    brings affected voices to exact expected duration.
     """
     breaks = _count_breaks(measure)
     if breaks[0] == 0 or _get_length(measure) > _MAX_MEASURE_LENGTH:
-        return []
+        return [], frozenset()
     fives = _find_fives(measure, symbols)
     if not fives:
-        return []
+        return [], frozenset()
     chosen: list[_QuintupletCandidate] = []
-    overrides: dict[int, Fraction] = {}
+    quin_overrides: dict[int, Fraction] = {}
+    remnant_overrides: dict[int, Fraction] = {}
     while True:
         trials: list[
             tuple[
@@ -654,14 +704,21 @@ def _choose_quintuplets(
                 list[int],
                 _QuintupletCandidate,
                 dict[int, Fraction],
+                dict[int, Fraction],
             ]
         ] = []
         for cand in fives:
-            if any(i in overrides for i in cand.indices):
+            if any(i in quin_overrides for i in cand.indices):
                 continue
             q_dur = Fraction(4, 5 * int(cand.value))
-            next_overrides = {**overrides, **dict.fromkeys(cand.indices, q_dur)}
-            cand_breaks = _count_breaks(measure, overrides=next_overrides)
+            next_quin_ov = {**quin_overrides, **dict.fromkeys(cand.indices, q_dur)}
+            next_remnants = (
+                _orphaned_triplet_remnants(measure, symbols, frozenset(next_quin_ov))
+                if cand.has_tup or remnant_overrides
+                else {}
+            )
+            combined_ov = {**next_remnants, **next_quin_ov}
+            cand_breaks = _count_breaks(measure, overrides=combined_ov)
             if cand_breaks[0] < breaks[0] or (
                 cand_breaks[0] == breaks[0] and cand_breaks[1] < breaks[1]
             ):
@@ -671,26 +728,30 @@ def _choose_quintuplets(
                     cand.off_beat,
                     sorted(cand.indices),
                     cand,
-                    next_overrides,
+                    next_quin_ov,
+                    next_remnants,
                 ))
         if not trials:
             break
-        best_breaks, _, _, _, best_cand, best_ov = min(trials, key=lambda t: t[:4])
+        best_breaks, _, _, _, best_cand, best_quin_ov, best_remnants = min(
+            trials, key=lambda t: t[:4]
+        )
         chosen.append(best_cand)
-        overrides, breaks = best_ov, best_breaks
+        quin_overrides, remnant_overrides, breaks = best_quin_ov, best_remnants, best_breaks
         if breaks[0] == 0:
             break
 
     if not chosen or breaks[0] != 0:
-        return []
+        return [], frozenset()
+    final_overrides = {**remnant_overrides, **quin_overrides}
     if expected is not None:
         affected_voices = {
-            voice for chord in measure for voice, _, index in chord if index in overrides
+            voice for chord in measure for voice, _, index in chord if index in final_overrides
         }
-        after = _voice_durations(measure, overrides=overrides)
+        after = _voice_durations(measure, overrides=final_overrides)
         if any(after.get(v, Fraction(0)) != expected for v in affected_voices):
-            return []
-    return chosen
+            return [], frozenset()
+    return chosen, frozenset(remnant_overrides)
 
 
 def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
@@ -701,28 +762,40 @@ def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     """
     measures = _split_into_measures(symbols)
     expected = _expected_measure_lengths(symbols, measures)
-    chosen_per_measure = [
+    results_per_measure = [
         _choose_quintuplets(measure, symbols, exp)
         for measure, exp in zip(measures, expected, strict=True)
     ]
     plain_counts: Counter[str] = Counter()
-    for in_measure in chosen_per_measure:
+    for in_measure, _ in results_per_measure:
         for cand in in_measure:
             if not cand.has_tup:
                 plain_counts[cand.value] += cand.group_count
 
-    quintuplets = {
-        index
-        for in_measure in chosen_per_measure
-        for cand in in_measure
-        if cand.has_tup or plain_counts[cand.value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
-        for index in cand.indices
-    }
-    if not quintuplets:
+    quintuplets: set[int] = set()
+    stripped_remnants: set[int] = set()
+    for in_measure, remnants in results_per_measure:
+        accepted = [
+            cand
+            for cand in in_measure
+            if cand.has_tup or plain_counts[cand.value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
+        ]
+        if not accepted or (remnants and len(accepted) != len(in_measure)):
+            continue
+        for cand in accepted:
+            quintuplets.update(cand.indices)
+        stripped_remnants.update(remnants)
+    if not quintuplets and not stripped_remnants:
         return symbols
-    return [
-        symbol.as_quintuplet() if i in quintuplets else symbol for i, symbol in enumerate(symbols)
-    ]
+    result: list[EncodedSymbol] = []
+    for i, symbol in enumerate(symbols):
+        if i in quintuplets:
+            result.append(symbol.as_quintuplet())
+        elif i in stripped_remnants:
+            result.append(symbol.remove_tuplet())
+        else:
+            result.append(symbol)
+    return result
 
 
 def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:

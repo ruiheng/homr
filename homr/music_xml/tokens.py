@@ -14,6 +14,7 @@ from homr.transformer.vocabulary import (
     EncodedSymbol,
     explicit_time_signature_length,
     is_barline_or_repeat,
+    is_power_of_two,
     segment_measures_by_time_signature,
     sort_token_chords,
     split_mixed_chord_tokens,
@@ -303,6 +304,7 @@ def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> li
     time = Fraction(0)
     all_ends: list[Fraction] = []
     voice_free: dict[str, Fraction] = {}
+    tuplet_acc: dict[str, Fraction] = {}
     output: list[SymbolChord] = []
     for group in measure:
         if group.is_barline():
@@ -315,15 +317,35 @@ def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> li
             output.append(group)
             continue
         positions = {s.position for s in timed}
+        pos_timed_map: dict[str, list[EncodedSymbol]] = defaultdict(list)
+        for s in timed:
+            pos_timed_map[s.position].append(s)
+        pos_is_tuplet = {
+            pos: min(syms, key=length).is_tuplet() for pos, syms in pos_timed_map.items()
+        }
         free = max((voice_free.get(pos, Fraction(0)) for pos in positions), default=Fraction(0))
         sync_start = max(time, free)
         pos_starts: dict[str, Fraction] = {}
         for pos in positions:
             pos_free = voice_free.get(pos, Fraction(0))
             pos_start = sync_start
-            if target > 0 and pos_start > pos_free:
-                cap = target - remaining.get(pos, Fraction(0))
-                pos_start = max(pos_free, min(pos_start, cap))
+            if pos_start > pos_free:
+                in_open_tuplet = not is_power_of_two(tuplet_acc.get(pos, Fraction(0)).denominator)
+                if in_open_tuplet and pos_is_tuplet[pos]:
+                    # Never inject a `<forward>` gap inside an unclosed tuplet run.
+                    pos_start = pos_free
+                else:
+                    if target > 0:
+                        cap = target - remaining.get(pos, Fraction(0))
+                        pos_start = max(pos_free, min(pos_start, cap))
+                    if (
+                        pos_start > pos_free
+                        and pos_free > 0
+                        and is_power_of_two(pos_free.denominator)
+                        and not is_power_of_two((pos_start - pos_free).denominator)
+                    ):
+                        # Never push a binary-aligned mid-bar voice off-grid via a non-binary gap.
+                        pos_start = pos_free
             pos_starts[pos] = pos_start
 
         unique_starts = sorted(set(pos_starts.values()))
@@ -346,6 +368,11 @@ def _set_measure_start_times(measure: list[SymbolChord], target: Fraction) -> li
             per_pos_min[symbol.position] = dur
         for pos, dur in per_pos_min.items():
             remaining[pos] = max(Fraction(0), remaining.get(pos, Fraction(0)) - dur)
+            if pos_is_tuplet[pos]:
+                acc = tuplet_acc.get(pos, Fraction(0)) + dur
+                tuplet_acc[pos] = Fraction(0) if is_power_of_two(acc.denominator) else acc
+            else:
+                tuplet_acc[pos] = Fraction(0)
         all_ends.extend(pos_starts[s.position] + length(s) for s in timed)
         min_start = unique_starts[0]
         future_ends = [end for end in all_ends if end > min_start]
