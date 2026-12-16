@@ -30,7 +30,7 @@ from homr.staff_tta import (
     _KV_MIN_ALT_PROB,
     _KV_SNAPSHOT_MARGIN_THRESHOLD,
     KvTraceSession,
-    is_rhythmic_branch_token,
+    is_compatible_rhythmic_branch,
     refine_anomalous_staffs,
 )
 from homr.system_repair import _layout, find_missed_grandstaff_merges
@@ -607,7 +607,7 @@ def parse_staffs(
                 snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
                 min_alt_prob=_KV_MIN_ALT_PROB,
                 max_snapshots=_KV_MAX_SNAPSHOTS,
-                eligible_token_fn=is_rhythmic_branch_token,
+                eligible_pair_fn=is_compatible_rhythmic_branch,
                 bar_start_snapshots=bar_starts,
             )
             return KvTraceSession(
@@ -626,7 +626,7 @@ def parse_staffs(
                     max_completed=_BEAM_MAX_COMPLETED,
                     branch_margin_threshold=_BEAM_MARGIN_THRESHOLD,
                     min_alt_prob=_BEAM_MIN_ALT_PROB,
-                    eligible_token_fn=is_rhythmic_branch_token,
+                    eligible_pair_fn=is_compatible_rhythmic_branch,
                     expected_barline_x=orig_x,
                     barline_x_tol=_KV_BARLINE_X_TOLERANCE_PX,
                 ),

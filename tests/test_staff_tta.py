@@ -5,12 +5,15 @@ import numpy as np
 
 from homr.debug import Debug
 from homr.model import MultiStaff, Staff, StaffPoint
+from homr.music_xml import model as xml_model
+from homr.music_xml.builder import PartBuilder
 from homr.music_xml.tokens import SymbolChord, _split_measures, split_mixed_chords
 from homr.staff_regions import StaffRegions
 from homr.staff_tta import (
     KvTraceSession,
     StaffScore,
     StaffTtaSpec,
+    is_compatible_rhythmic_branch,
     is_rhythmic_branch_token,
     is_staff_nearly_straight,
     prepare_staff_variant,
@@ -20,12 +23,15 @@ from homr.staff_tta import (
     should_accept_candidate,
     true_unit_size,
 )
+from homr.transformer.configs import default_config
 from homr.transformer.decoder_inference import (
     DecoderSnapshot,
     DecodeTraceStep,
     RhythmCandidate,
+    ScoreDecoder,
 )
-from homr.transformer.vocabulary import EncodedSymbol, sort_token_chords
+from homr.transformer.vocabulary import EncodedSymbol, empty, nonote, sort_token_chords
+from homr.triplet_restoration import restore_unmarked_triplets
 
 
 def _make_grand_staff(
@@ -354,6 +360,7 @@ class TestKvBranching(unittest.TestCase):
             "keySignature_1",
             "timeSignature/4",
             "rest_2m",
+            "rest_8G",
             "repeatEnd",
             "bolddoublebarline",
             "EOS",
@@ -686,6 +693,249 @@ class TestKvBranching(unittest.TestCase):
         self.assertTrue(final_score.is_clean())
         self.assertFalse(beam_called)
         self.assertEqual(desc, f"s{st0}:note_8->note_4")
+
+    def test_is_compatible_rhythmic_branch_enforces_aux_head_contract(self) -> None:
+        for src, dst in (
+            ("note_8", "note_16"),
+            ("note_4", "note_4."),
+            ("rest_8", "rest_4"),
+            ("note_8", "rest_8"),
+            ("note_8", "chord"),
+            ("rest_8", "chord"),
+        ):
+            self.assertTrue(is_compatible_rhythmic_branch(src, dst), f"{src}->{dst}")
+        for src, dst in (
+            ("rest_8", "note_8"),
+            ("chord", "note_8"),
+            ("chord", "rest_8"),
+            ("note_8", "rest_8G"),
+            ("note_8", "barline"),
+            ("barline", "note_8"),
+        ):
+            self.assertFalse(is_compatible_rhythmic_branch(src, dst), f"{src}->{dst}")
+
+    def test_branch_and_beam_coerce_aux_heads_and_preserve_leading_repeat_start(self) -> None:
+        cfg = default_config
+
+        def _make_stub_decoder() -> ScoreDecoder:
+            dec = ScoreDecoder.__new__(ScoreDecoder)
+            dec.config = cfg
+            dec.max_seq_len = 32
+            dec.eos_token = cfg.eos_token
+            dec.device = "cpu"
+            dec.device_id = 0
+            dec.output_names = []
+            dec.inv_rhythm_vocab = {v: k for k, v in cfg.rhythm_vocab.items()}
+            dec.inv_pitch_vocab = {v: k for k, v in cfg.pitch_vocab.items()}
+            dec.inv_lift_vocab = {v: k for k, v in cfg.lift_vocab.items()}
+            dec.inv_articulation_vocab = {v: k for k, v in cfg.articulation_vocab.items()}
+            dec.inv_slur_vocab = {v: k for k, v in cfg.slur_vocab.items()}
+            dec.inv_position_vocab = {v: k for k, v in cfg.position_vocab.items()}
+            dec.pitch_nonote_id = cfg.pitch_vocab[nonote]
+            dec.pitch_empty_id = cfg.pitch_vocab[empty]
+            dec.lift_nonote_id = cfg.lift_vocab[nonote]
+            dec.lift_empty_id = cfg.lift_vocab[empty]
+            dec.art_nonote_id = cfg.articulation_vocab[nonote]
+            dec.art_empty_id = cfg.articulation_vocab[empty]
+            dec.slur_nonote_id = cfg.slur_vocab[nonote]
+            dec.slur_empty_id = cfg.slur_vocab[empty]
+            dec.pos_nonote_id = cfg.position_vocab[nonote]
+            dec.init_cache = lambda cache_len=0: ([], [], [])  # type: ignore[method-assign]
+            return dec
+
+        def _logits(size: int, peak: int, second: tuple[int, float] | None = None) -> np.ndarray:
+            arr = np.full(size, -20.0, dtype=np.float32)
+            arr[peak] = 2.0
+            if second is not None:
+                arr[second[0]] = second[1]
+            return arr
+
+        # 1) branch_from_snapshot forcing note_8 -> rest_8 and note_8 -> chord
+        for forced_tok, exp_pitch, exp_pos in (
+            ("rest_8", empty, "upper"),
+            ("chord", nonote, nonote),
+        ):
+            dec = _make_stub_decoder()
+            seen_last_tokens: list[tuple[int, int, int, int, int]] = []
+
+            def _run_branch(step, last_tokens, _ctx, cache, _kin, _on, _log=seen_last_tokens):
+                _log.append(last_tokens)
+                if step == 0:
+                    return (
+                        cache,
+                        _logits(len(cfg.rhythm_vocab), cfg.rhythm_vocab["note_8"]),
+                        _logits(len(cfg.pitch_vocab), cfg.pitch_vocab["C5"]),
+                        _logits(len(cfg.lift_vocab), cfg.lift_vocab["#"]),
+                        _logits(len(cfg.position_vocab), cfg.position_vocab["upper"]),
+                        _logits(len(cfg.articulation_vocab), cfg.articulation_vocab["accent"]),
+                        _logits(len(cfg.slur_vocab), cfg.slur_vocab["slurStart"]),
+                        np.array([[100.0, 50.0]], dtype=np.float32),
+                    )
+                return (
+                    cache,
+                    _logits(len(cfg.rhythm_vocab), cfg.eos_token),
+                    _logits(len(cfg.pitch_vocab), cfg.pitch_vocab[nonote]),
+                    _logits(len(cfg.lift_vocab), cfg.lift_vocab[nonote]),
+                    _logits(len(cfg.position_vocab), cfg.position_vocab[nonote]),
+                    _logits(len(cfg.articulation_vocab), cfg.articulation_vocab[nonote]),
+                    _logits(len(cfg.slur_vocab), cfg.slur_vocab[nonote]),
+                    np.array([[200.0, 50.0]], dtype=np.float32),
+                )
+
+            dec._run_step = _run_branch  # type: ignore[method-assign]
+            snap = DecoderSnapshot(step=0, cache=[], prefix_symbols=[], last_tokens=(1, 0, 0, 0, 0))
+            out = dec.branch_from_snapshot(
+                snap, cfg.rhythm_vocab[forced_tok], context=np.zeros((1, 2, 4), dtype=np.float32)
+            )
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0].rhythm, forced_tok)
+            self.assertEqual(out[0].pitch, exp_pitch)
+            self.assertEqual(out[0].lift, exp_pitch)
+            self.assertEqual(out[0].articulation, exp_pitch)
+            self.assertEqual(out[0].slur, exp_pitch)
+            self.assertEqual(out[0].position, exp_pos)
+            # Autoregressive feedback fed to step 1 must also carry coerced aux token IDs
+            self.assertEqual(len(seen_last_tokens), 2)
+            self.assertEqual(
+                seen_last_tokens[1],
+                (
+                    cfg.rhythm_vocab[forced_tok],
+                    cfg.pitch_vocab[exp_pitch],
+                    cfg.lift_vocab[exp_pitch],
+                    cfg.articulation_vocab[exp_pitch],
+                    cfg.slur_vocab[exp_pitch],
+                ),
+            )
+
+        # 2) beam_search_bar: leading repeatStart must NOT drop the beam; note->rest coerces
+        #    aux heads while rest->note is blocked by is_compatible_rhythmic_branch.
+        dec = _make_stub_decoder()
+
+        def _run_beam(step, _last_tokens, _ctx, cache, _kin, _on):
+            if step == 0:
+                return (
+                    cache,
+                    _logits(len(cfg.rhythm_vocab), cfg.rhythm_vocab["repeatStart"]),
+                    _logits(len(cfg.pitch_vocab), cfg.pitch_vocab[nonote]),
+                    _logits(len(cfg.lift_vocab), cfg.lift_vocab[nonote]),
+                    _logits(len(cfg.position_vocab), cfg.position_vocab[nonote]),
+                    _logits(len(cfg.articulation_vocab), cfg.articulation_vocab[nonote]),
+                    _logits(len(cfg.slur_vocab), cfg.slur_vocab[nonote]),
+                    np.array([[20.0, 50.0]], dtype=np.float32),
+                )
+            if step == 1:
+                # Top-1 note_8 (C5), close alt rest_8 -> allowed & must coerce pitch to "_"
+                return (
+                    cache,
+                    _logits(
+                        len(cfg.rhythm_vocab),
+                        cfg.rhythm_vocab["note_8"],
+                        (cfg.rhythm_vocab["rest_8"], 1.5),
+                    ),
+                    _logits(len(cfg.pitch_vocab), cfg.pitch_vocab["C5"]),
+                    _logits(len(cfg.lift_vocab), cfg.lift_vocab["#"]),
+                    _logits(len(cfg.position_vocab), cfg.position_vocab["upper"]),
+                    _logits(len(cfg.articulation_vocab), cfg.articulation_vocab["accent"]),
+                    _logits(len(cfg.slur_vocab), cfg.slur_vocab[empty]),
+                    np.array([[100.0, 50.0]], dtype=np.float32),
+                )
+            if step == 2:
+                # Top-1 rest_4, close alt note_4 -> disallowed (would emit empty-pitch note)
+                return (
+                    cache,
+                    _logits(
+                        len(cfg.rhythm_vocab),
+                        cfg.rhythm_vocab["rest_4"],
+                        (cfg.rhythm_vocab["note_4"], 1.5),
+                    ),
+                    _logits(len(cfg.pitch_vocab), cfg.pitch_vocab[empty]),
+                    _logits(len(cfg.lift_vocab), cfg.lift_vocab[empty]),
+                    _logits(len(cfg.position_vocab), cfg.position_vocab["upper"]),
+                    _logits(len(cfg.articulation_vocab), cfg.articulation_vocab[empty]),
+                    _logits(len(cfg.slur_vocab), cfg.slur_vocab[empty]),
+                    np.array([[200.0, 50.0]], dtype=np.float32),
+                )
+            return (
+                cache,
+                _logits(len(cfg.rhythm_vocab), cfg.rhythm_vocab["barline"]),
+                _logits(len(cfg.pitch_vocab), cfg.pitch_vocab[nonote]),
+                _logits(len(cfg.lift_vocab), cfg.lift_vocab[nonote]),
+                _logits(len(cfg.position_vocab), cfg.position_vocab[nonote]),
+                _logits(len(cfg.articulation_vocab), cfg.articulation_vocab[nonote]),
+                _logits(len(cfg.slur_vocab), cfg.slur_vocab[nonote]),
+                np.array([[300.0, 50.0]], dtype=np.float32),
+            )
+
+        dec._run_step = _run_beam  # type: ignore[method-assign]
+        snap0 = DecoderSnapshot(step=0, cache=[], prefix_symbols=[], last_tokens=(1, 0, 0, 0, 0))
+        hyps = dec.beam_search_bar(
+            snap0,
+            context=np.zeros((1, 2, 4), dtype=np.float32),
+            eligible_pair_fn=is_compatible_rhythmic_branch,
+            expected_barline_x=300.0,
+        )
+        # Exactly 2 completed bars: [repeatStart, note_8, rest_4, barline] and
+        # [repeatStart, rest_8, rest_4, barline]; rest_4->note_4 was blocked.
+        self.assertEqual(len(hyps), 2)
+        bar_rhythms = [[s.rhythm for s in bar] for _, bar in hyps]
+        self.assertIn(["repeatStart", "note_8", "rest_4", "barline"], bar_rhythms)
+        self.assertIn(["repeatStart", "rest_8", "rest_4", "barline"], bar_rhythms)
+        rest_bar = next(bar for _, bar in hyps if bar[1].rhythm == "rest_8")
+        self.assertEqual(rest_bar[1].pitch, empty)
+        self.assertEqual(rest_bar[1].lift, empty)
+        self.assertEqual(rest_bar[1].articulation, empty)
+        self.assertEqual(rest_bar[1].position, "upper")
+
+    def test_builder_never_renders_rest_rhythm_as_pitched_note(self) -> None:
+        voice = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("timeSignature4/4"),
+            EncodedSymbol(
+                "rest_4", pitch="C5", lift="#", articulation=empty, slur=empty, position="upper"
+            ),
+            EncodedSymbol(
+                "note_4", pitch="E5", lift=empty, articulation=empty, slur=empty, position="upper"
+            ),
+            EncodedSymbol(
+                "note_2", pitch="G5", lift=empty, articulation=empty, slur=empty, position="upper"
+            ),
+            EncodedSymbol("barline"),
+        ]
+        part = xml_model.Part("P1", "Piano")
+        measures = PartBuilder(voice, part, None, None).build()
+        notes = [it for it in measures[0].items if isinstance(it, xml_model.Note)]
+        self.assertIsNone(notes[0].pitch)
+        self.assertEqual(notes[0].type, "quarter")
+        pitched = [n for n in notes if n.pitch is not None]
+        self.assertEqual([n.pitch.step for n in pitched if n.pitch is not None], ["E", "G"])
+
+    def test_single_chordal_plain_quintuplet_does_not_bypass_two_group_gate(self) -> None:
+        voice: list[EncodedSymbol] = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            EncodedSymbol("timeSignature2/4"),
+        ]
+        pairs = [("C5", "E5"), ("D5", "F5"), ("E5", "G5"), ("F5", "A5"), ("G5", "B5")]
+        for i, (p1, p2) in enumerate(pairs):
+            voice.append(EncodedSymbol("note_16", p1, empty, empty, empty, "upper"))
+            voice.append(EncodedSymbol("chord"))
+            voice.append(EncodedSymbol("note_16", p2, empty, empty, empty, "upper"))
+            if i == 0:
+                voice.append(EncodedSymbol("chord"))
+                voice.append(EncodedSymbol("note_4", "C3", empty, empty, empty, "lower"))
+        voice.extend([
+            EncodedSymbol("note_4", "A5", empty, empty, empty, "upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("note_4", "G2", empty, empty, empty, "lower"),
+            EncodedSymbol("barline"),
+        ])
+        out = restore_unmarked_triplets(voice)
+        upper_rhythms = [
+            s.rhythm for s in out if s.position == "upper" and s.rhythm.startswith("note_")
+        ]
+        # 10 symbols in 1 chordal 5-note beat = 1 group (< 2), must stay plain note_16
+        self.assertEqual(upper_rhythms, ["note_16"] * 10 + ["note_4"])
 
 
 if __name__ == "__main__":

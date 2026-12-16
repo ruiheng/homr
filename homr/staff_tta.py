@@ -122,18 +122,46 @@ class StaffScore:
         return self.bad_total == 0 and self.non_binary == 0 and self.hand_mismatch == 0
 
 
+def _rhythmic_token_kind(token: str) -> str | None:
+    if token.startswith("note_"):
+        return "note"
+    if token.startswith("rest_") and not token.endswith("m") and "G" not in token:
+        return "rest"
+    if token == "chord":
+        return "chord"
+    return None
+
+
 def is_rhythmic_branch_token(token: str) -> bool:
     """True for rhythm/chord tokens safe to explore during KV-cache branching.
 
     Excludes non-rhythmic markings (dynamics, octave shifts, voltas, clefs, key/time
-    signatures) and barlines so branching never perturbs measure structure or decoder
-    state via unrelated ornament flips.
+    signatures), multirests, grace rests, and barlines so branching never perturbs
+    measure structure or decoder state via unrelated ornament flips.
     """
-    if token.startswith("note_"):
+    return _rhythmic_token_kind(token) is not None
+
+
+def is_compatible_rhythmic_branch(src_rhythm: str, dst_rhythm: str) -> bool:
+    """True when forcing `dst_rhythm` at a step whose greedy top-1 is `src_rhythm`
+    has valid parallel auxiliary heads (pitch/lift/articulation/slur/position).
+
+    - Same-kind transitions (`note_* -> note_*`, `rest_* -> rest_*`): valid directly.
+    - `note_* -> rest_*` / `chord`, `rest_* -> chord`: valid once auxiliary heads are
+      coerced to `empty` / `nonote` in `ScoreDecoder._decode_step_symbol`.
+    - `rest_*`/`chord -> note_*` and `chord -> rest_*`: disallowed because the parallel
+      pitch/position heads were trained to predict `empty`/`nonote` rather than a real
+      notehead pitch or staff position.
+    """
+    src_kind = _rhythmic_token_kind(src_rhythm)
+    dst_kind = _rhythmic_token_kind(dst_rhythm)
+    if src_kind is None or dst_kind is None:
+        return False
+    if src_kind == dst_kind:
         return True
-    if token.startswith("rest_") and not token.endswith("m"):
+    if src_kind == "note" and dst_kind in ("rest", "chord"):
         return True
-    return token == "chord"
+    return src_kind == "rest" and dst_kind == "chord"
 
 
 def true_unit_size(staff: Staff) -> float:
@@ -744,7 +772,10 @@ def refine_staff_with_kv_branching(
                 for alt in tr.alternatives:
                     if branches_used >= max_branches or bar_branches >= max_branches_per_bar:
                         break
-                    if not is_rhythmic_branch_token(alt.rhythm) or alt.prob < _KV_MIN_ALT_PROB:
+                    if (
+                        not is_compatible_rhythmic_branch(tr.rhythm, alt.rhythm)
+                        or alt.prob < _KV_MIN_ALT_PROB
+                    ):
                         continue
                     branches_used += 1
                     bar_branches += 1
@@ -822,9 +853,9 @@ def refine_staff_with_kv_branching(
                     1
                     for tr in trace[b_start : b_end + 1]
                     if tr.margin < _BEAM_MARGIN_THRESHOLD
-                    and is_rhythmic_branch_token(tr.rhythm)
                     and any(
-                        is_rhythmic_branch_token(a.rhythm) and a.prob >= _BEAM_MIN_ALT_PROB
+                        is_compatible_rhythmic_branch(tr.rhythm, a.rhythm)
+                        and a.prob >= _BEAM_MIN_ALT_PROB
                         for a in tr.alternatives
                     )
                 )
@@ -865,7 +896,10 @@ def refine_staff_with_kv_branching(
             for alt in tr.alternatives:
                 if branches_used >= max_branches:
                     break
-                if not is_rhythmic_branch_token(alt.rhythm) or alt.prob < _KV_MIN_ALT_PROB:
+                if (
+                    not is_compatible_rhythmic_branch(tr.rhythm, alt.rhythm)
+                    or alt.prob < _KV_MIN_ALT_PROB
+                ):
                     continue
                 branches_used += 1
                 cand_raw = branch_fn(snap, alt.token_id, None)

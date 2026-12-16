@@ -9,7 +9,7 @@ import onnxruntime as ort
 from homr.onnx_providers import gpu_providers
 from homr.simple_logging import eprint
 from homr.transformer.configs import Config
-from homr.transformer.vocabulary import EncodedSymbol, is_barline_or_repeat
+from homr.transformer.vocabulary import EncodedSymbol, empty, is_barline_or_repeat, nonote
 from homr.type_definitions import NDArray
 
 _DEGENERATE_MIN_TAIL = 36
@@ -111,6 +111,15 @@ class ScoreDecoder:
         self.inv_articulation_vocab = {v: k for k, v in config.articulation_vocab.items()}
         self.inv_slur_vocab = {v: k for k, v in config.slur_vocab.items()}
         self.inv_position_vocab = {v: k for k, v in config.position_vocab.items()}
+        self.pitch_nonote_id = config.pitch_vocab[nonote]
+        self.pitch_empty_id = config.pitch_vocab[empty]
+        self.lift_nonote_id = config.lift_vocab[nonote]
+        self.lift_empty_id = config.lift_vocab[empty]
+        self.art_nonote_id = config.articulation_vocab[nonote]
+        self.art_empty_id = config.articulation_vocab[empty]
+        self.slur_nonote_id = config.slur_vocab[nonote]
+        self.slur_empty_id = config.slur_vocab[empty]
+        self.pos_nonote_id = config.position_vocab[nonote]
 
         self.fp16 = fp16
         self.use_gpu = use_gpu
@@ -271,6 +280,56 @@ class ScoreDecoder:
             outputs[6].numpy(),
         )
 
+    def _decode_step_symbol(
+        self,
+        r_id: int,
+        p_log: NDArray,
+        l_log: NDArray,
+        pos_log: NDArray,
+        a_log: NDArray,
+        s_log: NDArray,
+        attn: NDArray,
+        *,
+        align_aux_to_rhythm: bool = False,
+    ) -> tuple[EncodedSymbol, tuple[int, int, int, int, int]]:
+        """Build an `EncodedSymbol` and autoregressive token tuple for `r_id`.
+
+        When `align_aux_to_rhythm` is True (a non-top-1 or forced rhythm branch),
+        coerce auxiliary heads to match the target token's training contract so
+        cross-kind transitions (`note_* -> rest_*`, `note_*/rest_* -> chord`) never
+        emit phantom pitched rests or out-of-distribution KV-cache states.
+        """
+        r_tok = self.inv_rhythm_vocab[r_id]
+        if align_aux_to_rhythm and r_tok == "chord":
+            p_next = self.pitch_nonote_id
+            l_next = self.lift_nonote_id
+            a_next = self.art_nonote_id
+            s_next = self.slur_nonote_id
+            pos_next = self.pos_nonote_id
+        elif align_aux_to_rhythm and r_tok.startswith("rest"):
+            p_next = self.pitch_empty_id
+            l_next = self.lift_empty_id
+            a_next = self.art_empty_id
+            s_next = self.slur_empty_id
+            pos_next = int(np.argmax(pos_log))
+        else:
+            p_next = int(np.argmax(p_log))
+            l_next = int(np.argmax(l_log))
+            a_next = int(np.argmax(a_log))
+            s_next = int(np.argmax(s_log))
+            pos_next = int(np.argmax(pos_log))
+        attn_coords: Any = attn
+        sym = EncodedSymbol(
+            rhythm=r_tok,
+            pitch=self.inv_pitch_vocab[p_next],
+            lift=self.inv_lift_vocab[l_next],
+            articulation=self.inv_articulation_vocab[a_next],
+            slur=self.inv_slur_vocab[s_next],
+            position=self.inv_position_vocab[pos_next],
+            coordinates=attn_coords,
+        )
+        return sym, (r_id, p_next, l_next, a_next, s_next)
+
     def generate_with_trace(
         self,
         context: NDArray,
@@ -279,6 +338,7 @@ class ScoreDecoder:
         min_alt_prob: float = 0.06,
         max_snapshots: int = 16,
         eligible_token_fn: Callable[[str], bool] | None = None,
+        eligible_pair_fn: Callable[[str, str], bool] | None = None,
         bar_start_snapshots: dict[int, DecoderSnapshot] | None = None,
     ) -> tuple[list[EncodedSymbol], list[DecodeTraceStep], dict[int, DecoderSnapshot]]:
         """Greedy decode recording per-step rhythm confidence and bounded KV snapshots."""
@@ -327,17 +387,18 @@ class ScoreDecoder:
                 if tid != self.eos_token and prob >= min_alt_prob
             )
 
+            def _pair_ok(src_tok: str, dst_tok: str) -> bool:
+                if eligible_pair_fn is not None:
+                    return eligible_pair_fn(src_tok, dst_tok)
+                if eligible_token_fn is not None:
+                    return eligible_token_fn(src_tok) and eligible_token_fn(dst_tok)
+                return True
+
             if (
                 max_snapshots > 0
                 and margin < snapshot_margin_threshold
                 and alts
-                and (
-                    eligible_token_fn is None
-                    or (
-                        eligible_token_fn(top1_tok)
-                        and any(eligible_token_fn(alt.rhythm) for alt in alts)
-                    )
-                )
+                and any(_pair_ok(top1_tok, alt.rhythm) for alt in alts)
             ):
                 should_save = len(snapshots) < max_snapshots
                 evict_step: int | None = None
@@ -358,20 +419,8 @@ class ScoreDecoder:
                     )
                     snap_margins[step] = margin
 
-            p_next = int(np.argmax(p_log))
-            l_next = int(np.argmax(l_log))
-            a_next = int(np.argmax(a_log))
-            s_next = int(np.argmax(s_log))
-            pos_next = int(np.argmax(pos_log))
-            attn_coords: Any = attn
-            sym = EncodedSymbol(
-                rhythm=top1_tok,
-                pitch=self.inv_pitch_vocab[p_next],
-                lift=self.inv_lift_vocab[l_next],
-                articulation=self.inv_articulation_vocab[a_next],
-                slur=self.inv_slur_vocab[s_next],
-                position=self.inv_position_vocab[pos_next],
-                coordinates=attn_coords,
+            sym, next_tokens = self._decode_step_symbol(
+                r_next, p_log, l_log, pos_log, a_log, s_log, attn
             )
             symbols.append(sym)
             trace.append(
@@ -386,7 +435,7 @@ class ScoreDecoder:
             trimmed = _trim_degenerate_tail(symbols)
             if trimmed is not None:
                 return trimmed, trace[: len(trimmed)], snapshots
-            last_tokens = (r_next, p_next, l_next, a_next, s_next)
+            last_tokens = next_tokens
 
         return symbols, trace, snapshots
 
@@ -415,24 +464,20 @@ class ScoreDecoder:
             cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
                 step, last_tokens, ctx, cache, kv_input_names, output_names
             )
-            r_next = forced_rhythm_id if step == snapshot.step else int(np.argmax(r_log))
+            is_forced = step == snapshot.step
+            r_next = forced_rhythm_id if is_forced else int(np.argmax(r_log))
             if r_next == self.eos_token:
                 break
 
-            p_next = int(np.argmax(p_log))
-            l_next = int(np.argmax(l_log))
-            a_next = int(np.argmax(a_log))
-            s_next = int(np.argmax(s_log))
-            pos_next = int(np.argmax(pos_log))
-            attn_coords: Any = attn
-            sym = EncodedSymbol(
-                rhythm=self.inv_rhythm_vocab[r_next],
-                pitch=self.inv_pitch_vocab[p_next],
-                lift=self.inv_lift_vocab[l_next],
-                articulation=self.inv_articulation_vocab[a_next],
-                slur=self.inv_slur_vocab[s_next],
-                position=self.inv_position_vocab[pos_next],
-                coordinates=attn_coords,
+            sym, next_tokens = self._decode_step_symbol(
+                r_next,
+                p_log,
+                l_log,
+                pos_log,
+                a_log,
+                s_log,
+                attn,
+                align_aux_to_rhythm=is_forced,
             )
             symbols.append(sym)
             trimmed = _trim_degenerate_tail(symbols)
@@ -442,7 +487,7 @@ class ScoreDecoder:
                 emitted_barlines += 1
                 if emitted_barlines >= stop_after_barlines:
                     break
-            last_tokens = (r_next, p_next, l_next, a_next, s_next)
+            last_tokens = next_tokens
 
         return symbols
 
@@ -458,6 +503,7 @@ class ScoreDecoder:
         min_alt_prob: float = 0.08,
         max_alts_per_step: int = 2,
         eligible_token_fn: Callable[[str], bool] | None = None,
+        eligible_pair_fn: Callable[[str, str], bool] | None = None,
         expected_barline_x: float | None = None,
         barline_x_tol: float = 40.0,
     ) -> list[tuple[float, list[EncodedSymbol]]]:
@@ -504,25 +550,17 @@ class ScoreDecoder:
                 candidates: list[tuple[int, float]] = [(top1_id, top1_prob)]
                 if top1_id != self.eos_token and margin < branch_margin_threshold:
                     top1_tok = self.inv_rhythm_vocab[top1_id]
-                    if eligible_token_fn is None or eligible_token_fn(top1_tok):
-                        for alt_id, alt_prob in top_k[1:]:
-                            if alt_id == self.eos_token or alt_prob < min_alt_prob:
+                    for alt_id, alt_prob in top_k[1:]:
+                        if alt_id == self.eos_token or alt_prob < min_alt_prob:
+                            continue
+                        alt_tok = self.inv_rhythm_vocab[alt_id]
+                        if eligible_pair_fn is not None:
+                            if not eligible_pair_fn(top1_tok, alt_tok):
                                 continue
-                            alt_tok = self.inv_rhythm_vocab[alt_id]
-                            if eligible_token_fn is None or eligible_token_fn(alt_tok):
-                                candidates.append((alt_id, alt_prob))
-
-                p_next = int(np.argmax(p_log))
-                l_next = int(np.argmax(l_log))
-                a_next = int(np.argmax(a_log))
-                s_next = int(np.argmax(s_log))
-                pos_next = int(np.argmax(pos_log))
-                pitch_tok = self.inv_pitch_vocab[p_next]
-                lift_tok = self.inv_lift_vocab[l_next]
-                art_tok = self.inv_articulation_vocab[a_next]
-                slur_tok = self.inv_slur_vocab[s_next]
-                pos_tok = self.inv_position_vocab[pos_next]
-                attn_coords: Any = attn
+                        elif eligible_token_fn is not None:
+                            if not (eligible_token_fn(top1_tok) and eligible_token_fn(alt_tok)):
+                                continue
+                        candidates.append((alt_id, alt_prob))
 
                 for r_next, r_prob in candidates:
                     step_lp = cum_lp + math.log(max(r_prob, 1e-12))
@@ -531,18 +569,20 @@ class ScoreDecoder:
                             completed.append((step_lp / len(bar_syms), list(bar_syms)))
                         continue
 
-                    sym = EncodedSymbol(
-                        rhythm=self.inv_rhythm_vocab[r_next],
-                        pitch=pitch_tok,
-                        lift=lift_tok,
-                        articulation=art_tok,
-                        slur=slur_tok,
-                        position=pos_tok,
-                        coordinates=attn_coords,
+                    sym, next_tokens = self._decode_step_symbol(
+                        r_next,
+                        p_log,
+                        l_log,
+                        pos_log,
+                        a_log,
+                        s_log,
+                        attn,
+                        align_aux_to_rhythm=(r_next != top1_id),
                     )
                     new_bar_syms = [*bar_syms, sym]
                     if is_barline_or_repeat(sym):
-                        # Must contain at least one note/rest before closing the bar.
+                        # Closing barline when the bar already contains at least one note/rest;
+                        # leading barlines/repeatStart before the first note keep expanding (<=2).
                         if any(
                             s.rhythm.startswith(("note", "rest", "measureRest"))
                             for s in new_bar_syms
@@ -555,11 +595,13 @@ class ScoreDecoder:
                                         x_ok = False
                             if x_ok:
                                 completed.append((step_lp / len(new_bar_syms), new_bar_syms))
-                        continue
+                            continue
+                        if sum(1 for s in new_bar_syms if is_barline_or_repeat(s)) > 2:
+                            continue
 
                     next_active.append((
                         step_lp,
-                        (r_next, p_next, l_next, a_next, s_next),
+                        next_tokens,
                         next_cache,
                         new_bar_syms,
                     ))

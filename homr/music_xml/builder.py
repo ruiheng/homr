@@ -400,8 +400,14 @@ class PartBuilder:
         start = self.divisions(chord.start, minimum=0)
         result: list[m.Note] = []
         for layer, (layer_duration, symbols) in enumerate(_group_notes(chord.symbols).items()):
-            notes = [n for n in symbols if n.pitch not in (empty, nonote)]
-            rests = [n for n in symbols if n.pitch in (empty, nonote)]
+            notes = [
+                n
+                for n in symbols
+                if not n.rhythm.startswith("rest") and n.pitch not in (empty, nonote)
+            ]
+            rests = [
+                n for n in symbols if n.rhythm.startswith("rest") or n.pitch in (empty, nonote)
+            ]
             for i, note in enumerate(notes):
                 result.append(self.note(note, layer, i > 0, start))
             # A grace note without pitch would be a rest which takes no time.
@@ -417,7 +423,7 @@ class PartBuilder:
         note = m.Note(staff=staff, voice=voice, is_chord=is_chord, start=start)
         note.is_grace = "G" in symbol.rhythm
         note.position = symbol.position
-        if symbol.pitch == empty:
+        if symbol.rhythm.startswith("rest") or symbol.pitch == empty:
             note.is_measure_rest = duration.fraction.numerator == 0
         elif symbol.pitch == nonote:
             eprint("WARNING note without pitch", symbol)

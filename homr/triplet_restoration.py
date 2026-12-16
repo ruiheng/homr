@@ -21,6 +21,7 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
+from typing import NamedTuple
 
 from homr.transformer.vocabulary import (
     EncodedSymbol,
@@ -369,14 +370,18 @@ def _count_by_note_value(
     return Counter(_note_value(symbols, indices) for in_measure in chosen for indices in in_measure)
 
 
-def _find_fives(
-    measure: Measure, symbols: list[EncodedSymbol]
-) -> list[tuple[frozenset[int], str, bool, bool]]:
+class _QuintupletCandidate(NamedTuple):
+    indices: frozenset[int]
+    value: str
+    has_tup: bool
+    off_beat: bool
+    group_count: int
+
+
+def _find_fives(measure: Measure, symbols: list[EncodedSymbol]) -> list[_QuintupletCandidate]:
     """
     Find 5-chord runs in a voice sharing the same base plain value in {4, 8, 16, 32}
     (either plain or misclassified 3:2 triplet), plus adjacent 5+5 pairs.
-
-    Returns tuples of (indices, base_value, has_existing_tuplet, off_beat).
     """
     found: dict[tuple[tuple[int, ...], str], tuple[set[int], bool, bool]] = {}
     for voice in sorted({voice for chord in measure for voice, _, _ in chord}):
@@ -416,8 +421,8 @@ def _find_fives(
 
     # Also try pairs of directly following 5-chord runs (e.g. 5+5 against a half note)
     singles = list(found.items())
-    combined: dict[frozenset[int], tuple[str, bool, bool]] = {
-        frozenset(indices): (value, has_tup, off_beat)
+    combined: dict[frozenset[int], _QuintupletCandidate] = {
+        frozenset(indices): _QuintupletCandidate(frozenset(indices), value, has_tup, off_beat, 1)
         for (_, value), (indices, has_tup, off_beat) in singles
     }
     for (places, value), (indices, has_tup, off_beat) in singles:
@@ -438,16 +443,16 @@ def _find_fives(
                 and {symbols[index].position for index in next_indices} == voices
             ):
                 merged = frozenset(indices | next_indices)
-                combined.setdefault(merged, (value, has_tup or next_tup, off_beat))
-    return sorted(
-        [(idx, val, has_tup, ob) for idx, (val, has_tup, ob) in combined.items()],
-        key=lambda item: sorted(item[0]),
-    )
+                combined.setdefault(
+                    merged,
+                    _QuintupletCandidate(merged, value, has_tup or next_tup, off_beat, 2),
+                )
+    return sorted(combined.values(), key=lambda item: sorted(item.indices))
 
 
 def _choose_quintuplets(
     measure: Measure, symbols: list[EncodedSymbol], expected: Fraction | None = None
-) -> list[tuple[frozenset[int], str, bool]]:
+) -> list[_QuintupletCandidate]:
     """
     Restore 5:4 quintuplets in a broken measure when doing so eliminates ALL breaks
     in the measure and (when expected length is known) brings affected voices to
@@ -459,7 +464,7 @@ def _choose_quintuplets(
     fives = _find_fives(measure, symbols)
     if not fives:
         return []
-    chosen: list[tuple[frozenset[int], str, bool]] = []
+    chosen: list[_QuintupletCandidate] = []
     overrides: dict[int, Fraction] = {}
     while True:
         trials: list[
@@ -468,37 +473,31 @@ def _choose_quintuplets(
                 bool,
                 bool,
                 list[int],
-                frozenset[int],
-                str,
-                bool,
+                _QuintupletCandidate,
                 dict[int, Fraction],
             ]
         ] = []
-        for indices, value, has_tup, off_beat in fives:
-            if any(i in overrides for i in indices):
+        for cand in fives:
+            if any(i in overrides for i in cand.indices):
                 continue
-            q_dur = Fraction(4, 5 * int(value))
-            next_overrides = {**overrides, **dict.fromkeys(indices, q_dur)}
+            q_dur = Fraction(4, 5 * int(cand.value))
+            next_overrides = {**overrides, **dict.fromkeys(cand.indices, q_dur)}
             cand_breaks = _count_breaks(measure, overrides=next_overrides)
             if cand_breaks[0] < breaks[0] or (
                 cand_breaks[0] == breaks[0] and cand_breaks[1] < breaks[1]
             ):
                 trials.append((
                     cand_breaks,
-                    not has_tup,
-                    off_beat,
-                    sorted(indices),
-                    indices,
-                    value,
-                    has_tup,
+                    not cand.has_tup,
+                    cand.off_beat,
+                    sorted(cand.indices),
+                    cand,
                     next_overrides,
                 ))
         if not trials:
             break
-        best_breaks, _, _, _, best_idx, best_val, best_tup, best_ov = min(
-            trials, key=lambda t: t[:4]
-        )
-        chosen.append((best_idx, best_val, best_tup))
+        best_breaks, _, _, _, best_cand, best_ov = min(trials, key=lambda t: t[:4])
+        chosen.append(best_cand)
         overrides, breaks = best_ov, best_breaks
         if breaks[0] == 0:
             break
@@ -529,17 +528,16 @@ def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     ]
     plain_counts: Counter[str] = Counter()
     for in_measure in chosen_per_measure:
-        for indices, value, has_tup in in_measure:
-            if not has_tup:
-                # Count distinct 5-chord beat groups for purely plain runs
-                plain_counts[value] += max(1, len(indices) // 5)
+        for cand in in_measure:
+            if not cand.has_tup:
+                plain_counts[cand.value] += cand.group_count
 
     quintuplets = {
         index
         for in_measure in chosen_per_measure
-        for indices, value, has_tup in in_measure
-        if has_tup or plain_counts[value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
-        for index in indices
+        for cand in in_measure
+        if cand.has_tup or plain_counts[cand.value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
+        for index in cand.indices
     }
     if not quintuplets:
         return symbols

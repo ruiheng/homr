@@ -362,3 +362,17 @@ barline . . . . ."""
         # Two plain 5-note beats (5+5) achieve 0 breaks and exact 2/4 -> restore to note_20
         res_pair = restore_unmarked_triplets(_voice(header_24, pair_fives))
         self.assertEqual(_rhythms(res_pair, "upper"), ["note_20"] * 10)
+
+    def test_single_chordal_plain_quintuplet_does_not_bypass_two_group_gate(self) -> None:
+        """One 5-chord beat of two-note chords has 10 symbols but is still only 1 group."""
+        header_24 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature2/4 . . . . ."""
+        chordal_single_five = """note_16 C5 _ _ _ upper&note_16 E5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_16 D5 _ _ _ upper&note_16 F5 _ _ _ upper
+note_16 E5 _ _ _ upper&note_16 G5 _ _ _ upper
+note_16 F5 _ _ _ upper&note_16 A5 _ _ _ upper
+note_16 G5 _ _ _ upper&note_16 B5 _ _ _ upper
+note_4 A5 _ _ _ upper&note_4 G2 _ _ _ lower
+barline . . . . ."""
+        res = restore_unmarked_triplets(_voice(header_24, chordal_single_five))
+        self.assertEqual(_rhythms(res, "upper"), ["note_16"] * 10 + ["note_4"])
