@@ -1,13 +1,36 @@
 import unittest
 from fractions import Fraction
 
-from homr.transformer.vocabulary import EncodedSymbol
+from homr.transformer.vocabulary import EncodedSymbol, _fix_over_eager_tuplets, sort_token_chords
 from homr.triplet_restoration import (
     _expected_measure_lengths,
     _split_into_measures,
     restore_unmarked_triplets,
 )
-from training.transformer.training_vocabulary import read_token_lines
+
+
+def _read_token_lines(lines: list[str]) -> list[EncodedSymbol]:
+    """Torch-free parser matching ``training_vocabulary.read_token_lines`` for tests."""
+    result: list[EncodedSymbol] = []
+    for line in lines:
+        for i, entry in enumerate(line.split("&")):
+            if "tieSlur" in entry:
+                continue
+            parts = entry.strip().split()
+            if len(parts) == 6:
+                rhythm, pitch, lift, articulation, slur, position = parts
+            elif len(parts) == 5:
+                rhythm, pitch, lift, articulation, slur = parts
+                position = "upper"
+            else:
+                rhythm, pitch, lift, articulation = parts
+                slur = "."
+                position = "upper"
+            if i > 0:
+                result.append(EncodedSymbol("chord"))
+            result.append(EncodedSymbol(rhythm, pitch, lift, articulation, slur, position))
+    return result
+
 
 HEADER = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
 keySignature_0 . . . . .
@@ -94,7 +117,7 @@ barline . . . . ."""
 
 
 def _voice(*parts: str) -> list[EncodedSymbol]:
-    return read_token_lines("\n".join(parts).splitlines())
+    return _read_token_lines("\n".join(parts).splitlines())
 
 
 def _rhythms(symbols: list[EncodedSymbol], position: str) -> list[str]:
@@ -376,3 +399,94 @@ note_4 A5 _ _ _ upper&note_4 G2 _ _ _ lower
 barline . . . . ."""
         res = restore_unmarked_triplets(_voice(header_24, chordal_single_five))
         self.assertEqual(_rhythms(res, "upper"), ["note_16"] * 10 + ["note_4"])
+
+    def test_half_bar_split_restores_triplets_against_peer_voice(self) -> None:
+        """In a 12/8 half-bar (6/8 LH vs 18 plain 16ths RH), RH compresses to match 6/8 LH."""
+        header_12_8 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature12/8 . . . . ."""
+        half_bar_lines: list[str] = []
+        for _ in range(6):
+            half_bar_lines.append("note_16 C5 _ _ _ upper&note_8 C3 _ _ _ lower")
+            half_bar_lines.append("note_16 D5 _ _ _ upper")
+            half_bar_lines.append("note_16 E5 _ _ _ upper")
+        half_bar_lines.append(BARLINE)
+        half_bar = "\n".join(half_bar_lines)
+        res = restore_unmarked_triplets(_voice(header_12_8, half_bar, half_bar))
+        self.assertEqual(_rhythms(res, "upper"), ["note_24"] * 36)
+        self.assertEqual(_rhythms(res, "lower"), ["note_8"] * 12)
+
+    def test_uniform_unmarked_triplets_in_confirmed_three_four_restore(self) -> None:
+        """9 plain eighths in both hands inside a confirmed 3/4 segment restore to note_12."""
+        header_34 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature3/4 . . . . ."""
+        clean_34 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+barline . . . . ."""
+        nine_eighths = "\n".join([
+            *["note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower"] * 9,
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_34, clean_34, clean_34, nine_eighths))
+        self.assertEqual(_rhythms(res, "upper"), ["note_4"] * 6 + ["note_12"] * 9)
+        self.assertEqual(_rhythms(res, "lower"), ["note_4"] * 6 + ["note_12"] * 9)
+
+    def test_mixed_break_then_synchronized_triplet_tail_in_confirmed_three_four(self) -> None:
+        """Beat 1 (3 eighths vs eighth+rest) + beats 2-3 (6 synchronized eighths) in 3/4."""
+        header_34 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature3/4 . . . . ."""
+        clean_34 = """note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 D3 _ _ _ lower
+note_4 E5 _ _ _ upper&note_4 E3 _ _ _ lower
+barline . . . . ."""
+        mixed_bar = "\n".join([
+            "note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower",
+            "note_8 D5 _ _ _ upper",
+            "rest_8 _ _ _ _ lower",
+            "note_8 E5 _ _ _ upper",
+            *["note_8 F5 _ _ _ upper&note_8 F3 _ _ _ lower"] * 6,
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_34, clean_34, clean_34, mixed_bar))
+        self.assertEqual(_rhythms(res, "upper"), ["note_4"] * 6 + ["note_12"] * 9)
+        self.assertEqual(
+            _rhythms(res, "lower"), ["note_4"] * 6 + ["note_8", "rest_8"] + ["note_12"] * 6
+        )
+
+    def test_unconfirmed_meter_does_not_compress_uniform_six_eight_as_two_four(self) -> None:
+        """If 2/4 is never confirmed by any clean bar, uniform 6/8 bars stay plain note_8."""
+        header_24 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . ."""
+        six_eighths = "\n".join([
+            *["note_8 C5 _ _ _ upper&note_8 C3 _ _ _ lower"] * 6,
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_24, six_eighths, six_eighths, six_eighths))
+        self.assertEqual(_rhythms(res, "upper"), ["note_8"] * 18)
+        self.assertEqual(_rhythms(res, "lower"), ["note_8"] * 18)
+
+    def test_fix_over_eager_tuplets_preserves_peer_aligned_half_bar_triplets(self) -> None:
+        """In 12/8, a 6/8 half-bar where upper 18x note_24 matches lower 6x note_8 stays tuplet."""
+        header_12_8 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature12/8 . . . . ."""
+        full_lines: list[str] = []
+        for _ in range(12):
+            full_lines.append("note_24 C5 _ _ _ upper&note_8 C3 _ _ _ lower")
+            full_lines.append("note_24 D5 _ _ _ upper")
+            full_lines.append("note_24 E5 _ _ _ upper")
+        full_lines.append(BARLINE)
+        half_lines: list[str] = []
+        for _ in range(6):
+            half_lines.append("note_24 C5 _ _ _ upper&note_8 C3 _ _ _ lower")
+            half_lines.append("note_24 D5 _ _ _ upper")
+            half_lines.append("note_24 E5 _ _ _ upper")
+        half_lines.append(BARLINE)
+        voice = _voice(header_12_8, "\n".join(full_lines), "\n".join(half_lines))
+        cleaned = _fix_over_eager_tuplets(sort_token_chords(voice))
+        flat = [s for chord in cleaned for s in chord]
+        self.assertEqual(_rhythms(flat, "upper"), ["note_24"] * 54)

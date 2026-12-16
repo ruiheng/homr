@@ -31,7 +31,6 @@ from homr.transformer.decoder_inference import (
     ScoreDecoder,
 )
 from homr.transformer.vocabulary import EncodedSymbol, empty, nonote, sort_token_chords
-from homr.triplet_restoration import restore_unmarked_triplets
 
 
 def _make_grand_staff(
@@ -908,34 +907,6 @@ class TestKvBranching(unittest.TestCase):
         self.assertEqual(notes[0].type, "quarter")
         pitched = [n for n in notes if n.pitch is not None]
         self.assertEqual([n.pitch.step for n in pitched if n.pitch is not None], ["E", "G"])
-
-    def test_single_chordal_plain_quintuplet_does_not_bypass_two_group_gate(self) -> None:
-        voice: list[EncodedSymbol] = [
-            EncodedSymbol("clef_G2", position="upper"),
-            EncodedSymbol("chord"),
-            EncodedSymbol("clef_F4", position="lower"),
-            EncodedSymbol("timeSignature2/4"),
-        ]
-        pairs = [("C5", "E5"), ("D5", "F5"), ("E5", "G5"), ("F5", "A5"), ("G5", "B5")]
-        for i, (p1, p2) in enumerate(pairs):
-            voice.append(EncodedSymbol("note_16", p1, empty, empty, empty, "upper"))
-            voice.append(EncodedSymbol("chord"))
-            voice.append(EncodedSymbol("note_16", p2, empty, empty, empty, "upper"))
-            if i == 0:
-                voice.append(EncodedSymbol("chord"))
-                voice.append(EncodedSymbol("note_4", "C3", empty, empty, empty, "lower"))
-        voice.extend([
-            EncodedSymbol("note_4", "A5", empty, empty, empty, "upper"),
-            EncodedSymbol("chord"),
-            EncodedSymbol("note_4", "G2", empty, empty, empty, "lower"),
-            EncodedSymbol("barline"),
-        ])
-        out = restore_unmarked_triplets(voice)
-        upper_rhythms = [
-            s.rhythm for s in out if s.position == "upper" and s.rhythm.startswith("note_")
-        ]
-        # 10 symbols in 1 chordal 5-note beat = 1 group (< 2), must stay plain note_16
-        self.assertEqual(upper_rhythms, ["note_16"] * 10 + ["note_4"])
 
 
 if __name__ == "__main__":

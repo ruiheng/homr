@@ -968,14 +968,20 @@ def _positions_with_spurious_tuplets(
         plain = plain_durs.get(pos, Fraction(0))
         if raw <= 0 or plain == raw:
             continue
+        other_raw = [d for p2, d in raw_durs.items() if p2 != pos and d > 0]
+        aligned_with_peer = (
+            _is_power_of_two(raw.denominator) and bool(other_raw) and raw == max(other_raw)
+        )
         # 1. Incomplete/isolated tuplet in this voice (denominator keeps an odd prime factor 3/5/7)
         #    and stripping tuplets brings it closer to (or not further from) the typical bar length.
         incomplete_tuplet = not _is_power_of_two(raw.denominator) and abs(plain - typical) <= abs(
             raw - typical
         )
         # 2. Voice is shorter than the typical measure length, and stripping tuplets does not
-        #    overshoot typical (recovers 3x false triplets such as note_6*3 making 5/4 in 6/4).
-        short_voice = raw < typical and plain <= typical
+        #    overshoot typical (recovers 3x false triplets such as note_6*3 making 5/4 in 6/4),
+        #    unless this voice is already cleanly aligned with a peer voice (e.g., 6/8 half-bar
+        #    split across a system break in 12/8, or a pickup bar with triplets).
+        short_voice = raw < typical and plain <= typical and not aligned_with_peer
         if incomplete_tuplet or short_voice:
             bad.add(pos)
     return bad

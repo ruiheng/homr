@@ -313,7 +313,13 @@ def _respects_expected_length(
     candidate: frozenset[int],
     expected: Fraction | None,
 ) -> bool:
-    """Reject triplet restorations that compress an already-at-target voice below expected."""
+    """Reject triplet restorations that compress an already-at-target voice below expected.
+
+    Also permits partial-bar alignment (e.g., a 12/8 bar split into two 6/8 halves
+    across a system break) when every unaffected voice establishes a uniform shorter
+    peer length ``peer < expected`` and the candidate compresses an overshooting voice
+    downward toward ``peer`` without dropping below it.
+    """
     if expected is None:
         return True
     affected_voices = {
@@ -321,11 +327,24 @@ def _respects_expected_length(
     }
     before = _voice_durations(measure, current)
     after = _voice_durations(measure, current | candidate)
+    other_durs = [d for v, d in before.items() if v not in affected_voices and d > 0]
+    peer_target = max(other_durs) if other_durs else None
     for voice in affected_voices:
         b = before.get(voice, Fraction(0))
         a = after.get(voice, Fraction(0))
-        if b == expected or abs(a - expected) > abs(b - expected):
+        if b == expected:
             return False
+        if abs(a - expected) <= abs(b - expected):
+            continue
+        # Allow compressing an overshooting voice down to a shorter partial-bar peer
+        if (
+            peer_target is not None
+            and peer_target < expected
+            and b > peer_target
+            and a >= peer_target
+        ):
+            continue
+        return False
     return True
 
 
@@ -342,6 +361,7 @@ def _choose_triplets(
     breaks = _count_breaks(measure)
     if breaks[0] == 0 or _get_length(measure) > _MAX_MEASURE_LENGTH:
         return []
+    initial_durs = _voice_durations(measure)
     threes = _find_threes(measure, symbols)
     while True:
         trials = [
@@ -357,7 +377,154 @@ def _choose_triplets(
             break
         chosen.append(best)
         triplets, breaks = triplets | best, best_breaks
+    # If any voice started below `expected` and was compressed further below `expected`
+    # via partial-bar peer alignment, commit only if it lands exactly on the peer length.
+    if chosen and expected is not None:
+        final_durs = _voice_durations(measure, triplets)
+        affected_all = {
+            voice for chord in measure for voice, _, index in chord if index in triplets
+        }
+        other_final = [d for v, d in final_durs.items() if v not in affected_all and d > 0]
+        peer_final = max(other_final) if other_final else None
+        for v in affected_all:
+            init_v = initial_durs.get(v, Fraction(0))
+            fin_v = final_durs.get(v, Fraction(0))
+            if init_v < expected and fin_v < init_v and fin_v != peer_final:
+                return []
     return chosen
+
+
+def _choose_uniform_triplets(
+    measure: Measure,
+    symbols: list[EncodedSymbol],
+    existing: frozenset[int],
+    expected: Fraction | None,
+    confirmed: bool,
+) -> list[frozenset[int]]:
+    """
+    Restore unmarked triplets in a break-free (or post-break-resolution) overfull measure
+    inside a confirmed meter segment when every voice shares the same overfull duration
+    ``cur_len > expected`` and a contiguous all-voice plain run of ``3k`` (``k >= 2``)
+    uniform-value chords accounts for exactly ``3 * (cur_len - expected)``, so converting
+    that run lands every voice exactly on ``expected`` with zero breaks.
+    """
+    if expected is None or not confirmed or not measure:
+        return []
+    if _count_breaks(measure, existing)[0] != 0 or _get_length(measure) > _MAX_MEASURE_LENGTH:
+        return []
+    durs = _voice_durations(measure, existing)
+    if not durs:
+        return []
+    cur_lens = set(durs.values())
+    if len(cur_lens) != 1:
+        return []
+    cur_len = cur_lens.pop()
+    if cur_len <= expected:
+        return []
+    target_plain_dur = (cur_len - expected) * 3
+
+    voices = sorted(durs)
+    # Identify chord positions that are NOT already in `existing` and where every active
+    # voice participates with a single plain note value per voice (synchronized run).
+    voice_runs: dict[str, list[tuple[int, str, list[int]]]] = {v: [] for v in voices}
+    for pos, chord in enumerate(measure):
+        by_v: dict[str, list[int]] = {}
+        for v, _, idx in chord:
+            by_v.setdefault(v, []).append(idx)
+        for v, idxs in by_v.items():
+            if any(idx in existing for idx in idxs):
+                voice_runs[v].append((pos, "", idxs))
+                continue
+            matches = [_PLAIN.match(symbols[idx].rhythm) for idx in idxs]
+            vals = {m[2] for m in matches if m is not None}
+            val = vals.pop() if all(matches) and len(vals) == 1 else ""
+            voice_runs[v].append((pos, val, idxs))
+
+    # Each voice must have a contiguous plain run of at least `need_chords` (3k, k>=2)
+    # chords whose trailing `need_chords` span equals `target_plain_dur`, covering the
+    # exact same measure chord span across all voices, with at least one voice anchored
+    # at `len(run) == need_chords` so the triplet boundary is never arbitrary.
+    selected_groups: dict[str, list[list[int]]] = {}
+    span_start: int | None = None
+    span_end: int | None = None
+    anchored = False
+    for v in voices:
+        entries = voice_runs[v]
+        chosen_run: list[tuple[int, str, list[int]]] | None = None
+        is_exact_run = False
+        i = len(entries) - 1
+        while i >= 0:
+            val = entries[i][1]
+            if not val:
+                i -= 1
+                continue
+            j = i
+            while j >= 0 and entries[j][1] == val:
+                j -= 1
+            run = entries[j + 1 : i + 1]
+            note_dur = Fraction(1, int(val))
+            need_chords = target_plain_dur / note_dur
+            if (
+                need_chords.denominator == 1
+                and int(need_chords) >= 6
+                and int(need_chords) % 3 == 0
+                and len(run) >= int(need_chords)
+            ):
+                tail = run[-int(need_chords) :]
+                if any(
+                    symbols[idx].rhythm.startswith("note") for _, _, idxs in tail for idx in idxs
+                ):
+                    chosen_run = tail
+                    is_exact_run = len(run) == int(need_chords)
+                    break
+            i = j
+        if chosen_run is None:
+            return []
+        if is_exact_run:
+            anchored = True
+        r_start, r_end = chosen_run[0][0], chosen_run[-1][0]
+        if span_start is None:
+            span_start, span_end = r_start, r_end
+        elif span_start != r_start or span_end != r_end:
+            return []
+        selected_groups[v] = [
+            [idx for _, _, idxs in chosen_run[k : k + 3] for idx in idxs]
+            for k in range(0, len(chosen_run), 3)
+        ]
+    if not anchored:
+        return []
+
+    candidate_all = frozenset(idx for gs in selected_groups.values() for g in gs for idx in g)
+    if _count_breaks(measure, existing | candidate_all)[0] != 0:
+        return []
+    after = _voice_durations(measure, existing | candidate_all)
+    if any(d != expected for d in after.values()):
+        return []
+
+    group_counts = {len(gs) for gs in selected_groups.values()}
+    if len(group_counts) == 1:
+        n_groups = group_counts.pop()
+        return [
+            frozenset(idx for gs in selected_groups.values() for idx in gs[g])
+            for g in range(n_groups)
+        ]
+    return [frozenset(group) for gs in selected_groups.values() for group in gs]
+
+
+def _confirmed_expected_flags(
+    symbols: list[EncodedSymbol],
+    measures: list[Measure],
+    expected: list[Fraction | None],
+) -> list[bool]:
+    """Return True per measure when at least one clean bar in its meter segment matches expected."""
+    segs = segment_measures_by_time_signature(_split_into_chord_measures(symbols))
+    confirmed_segs: set[int] = set()
+    for measure, seg, exp in zip(measures, segs, expected, strict=True):
+        if exp is None or not measure or _count_breaks(measure)[0] != 0:
+            continue
+        if max(_voice_durations(measure).values(), default=Fraction(0)) == exp:
+            confirmed_segs.add(seg.segment_id)
+    return [seg.segment_id in confirmed_segs for seg in segs]
 
 
 def _note_value(symbols: list[EncodedSymbol], indices: frozenset[int]) -> str:
@@ -554,10 +721,13 @@ def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbo
     symbols = _restore_quintuplets(symbols)
     measures = _split_into_measures(symbols)
     expected = _expected_measure_lengths(symbols, measures)
-    chosen = [
-        _choose_triplets(measure, symbols, exp)
-        for measure, exp in zip(measures, expected, strict=True)
-    ]
+    confirmed = _confirmed_expected_flags(symbols, measures, expected)
+    chosen: list[list[frozenset[int]]] = []
+    for measure, exp, is_conf in zip(measures, expected, confirmed, strict=True):
+        picked = _choose_triplets(measure, symbols, exp)
+        existing = frozenset().union(*picked) if picked else frozenset()
+        extra = _choose_uniform_triplets(measure, symbols, existing, exp, is_conf)
+        chosen.append(picked + extra)
     shown = _count_by_note_value(symbols, chosen)
     triplets = {
         index
