@@ -52,10 +52,27 @@ _MIN_TRIPLETS_ON_A_PAGE = 3
 _MAX_MEASURE_LENGTH = 2
 
 _PLAIN = re.compile(r"(note|rest)_(4|8|16|32|64)$")
+_QUINTUPLET_BASE_STR = frozenset({"4", "8", "16", "32"})
+_MIN_PLAIN_QUINTUPLETS_ON_A_PAGE = 2
 
 
 def _as_triplet(symbol: EncodedSymbol) -> EncodedSymbol:
     return symbol.as_triplet() if _PLAIN.match(symbol.rhythm) else symbol
+
+
+def _quintuplet_base_value(symbol: EncodedSymbol) -> tuple[str, bool] | None:
+    """Return (plain_base_str, was_already_tuplet) if symbol is plain or triplet of {4,8,16,32}."""
+    base_symbol = symbol.remove_tuplet()
+    match = _PLAIN.match(base_symbol.rhythm)
+    if not match or match[2] not in _QUINTUPLET_BASE_STR:
+        return None
+    base = int(match[2])
+    if symbol.rhythm == base_symbol.rhythm:
+        return match[2], False
+    # Only retype misclassified 3:2 triplets (e.g. note_24 -> note_20), not unrelated tuplets
+    if symbol.rhythm == f"{match[1]}_{base * 3 // 2}":
+        return match[2], True
+    return None
 
 
 def _split_into_chord_measures(symbols: list[EncodedSymbol]) -> list[list[list[EncodedSymbol]]]:
@@ -85,12 +102,14 @@ def _split_into_measures(symbols: list[EncodedSymbol]) -> list[Measure]:
 
 
 def _play(
-    measure: Measure, triplets: frozenset[int] = frozenset()
+    measure: Measure,
+    triplets: frozenset[int] = frozenset(),
+    overrides: dict[int, Fraction] | None = None,
 ) -> Iterator[tuple[Fraction, list[tuple[str, Fraction]]]]:
     """
     Times the measure the way the MusicXML generator does it: a chord starts when the
-    earliest note which is still sounding ends. The notes in triplets are played as
-    members of a triplet.
+    earliest note which is still sounding ends. Notes in triplets are scaled by 2/3,
+    and notes in overrides use their explicit duration.
 
     Yields the start of every chord together with the voice and the end of each of its notes.
     """
@@ -99,7 +118,12 @@ def _play(
     for chord in measure:
         notes = []
         for voice, duration, index in chord:
-            played = duration * 2 / 3 if index in triplets else duration
+            if overrides is not None and index in overrides:
+                played = overrides[index]
+            elif index in triplets:
+                played = duration * 2 / 3
+            else:
+                played = duration
             if played > 0:
                 notes.append((voice, clock + played))
         yield clock, notes
@@ -109,7 +133,11 @@ def _play(
             sounding = [end for end in sounding if end > clock]
 
 
-def _count_breaks(measure: Measure, triplets: frozenset[int] = frozenset()) -> tuple[int, Fraction]:
+def _count_breaks(
+    measure: Measure,
+    triplets: frozenset[int] = frozenset(),
+    overrides: dict[int, Fraction] | None = None,
+) -> tuple[int, Fraction]:
     """
     Counts the places where a voice does not carry on exactly where its previous note
     ended, and the voices which end before the measure does.
@@ -119,7 +147,7 @@ def _count_breaks(measure: Measure, triplets: frozenset[int] = frozenset()) -> t
     end_of_voice: dict[str, Fraction] = {}
     breaks = 0
     size = Fraction(0)
-    for start, notes in _play(measure, triplets):
+    for start, notes in _play(measure, triplets, overrides):
         ends: dict[str, Fraction] = {}
         for voice, end in notes:
             ends[voice] = max(ends.get(voice, end), end)
@@ -221,14 +249,21 @@ def _add_following_three(
 
 
 def _voice_durations(
-    measure: Measure, triplets: frozenset[int] = frozenset()
+    measure: Measure,
+    triplets: frozenset[int] = frozenset(),
+    overrides: dict[int, Fraction] | None = None,
 ) -> dict[str, Fraction]:
     """Per-voice sum of shortest positive duration per chord."""
     totals: dict[str, Fraction] = {}
     for chord in measure:
         per_voice: dict[str, Fraction] = {}
         for voice, duration, index in chord:
-            played = duration * 2 / 3 if index in triplets else duration
+            if overrides is not None and index in overrides:
+                played = overrides[index]
+            elif index in triplets:
+                played = duration * 2 / 3
+            else:
+                played = duration
             if played <= 0:
                 continue
             prev = per_voice.get(voice)
@@ -334,11 +369,191 @@ def _count_by_note_value(
     return Counter(_note_value(symbols, indices) for in_measure in chosen for indices in in_measure)
 
 
+def _find_fives(
+    measure: Measure, symbols: list[EncodedSymbol]
+) -> list[tuple[frozenset[int], str, bool, bool]]:
+    """
+    Find 5-chord runs in a voice sharing the same base plain value in {4, 8, 16, 32}
+    (either plain or misclassified 3:2 triplet), plus adjacent 5+5 pairs.
+
+    Returns tuples of (indices, base_value, has_existing_tuplet, off_beat).
+    """
+    found: dict[tuple[tuple[int, ...], str], tuple[set[int], bool, bool]] = {}
+    for voice in sorted({voice for chord in measure for voice, _, _ in chord}):
+        chords = [
+            (place, [index for v, _, index in chord if v == voice])
+            for place, chord in enumerate(measure)
+        ]
+        chords = [(place, notes) for place, notes in chords if notes]
+        parsed: list[tuple[str, bool] | None] = []
+        for _, notes in chords:
+            info = [_quintuplet_base_value(symbols[index]) for index in notes]
+            if all(x is not None for x in info):
+                bases = {x[0] for x in info if x is not None}
+                has_tup = any(x[1] for x in info if x is not None)
+                parsed.append((bases.pop(), has_tup) if len(bases) == 1 else None)
+            else:
+                parsed.append(None)
+        values = [p[0] if p is not None else None for p in parsed]
+        start_of_run = 0
+        for i, value in enumerate(values):
+            if i > 0 and (value is None or value != values[i - 1]):
+                start_of_run = i
+            if value is None or values[i : i + 5] != [value] * 5:
+                continue
+            in_voice = [index for _, notes in chords[i : i + 5] for index in notes]
+            if not any(symbols[index].rhythm.startswith("note") for index in in_voice):
+                continue
+            has_tup = any(p is not None and p[1] for p in parsed[i : i + 5])
+            key = (tuple(place for place, _ in chords[i : i + 5]), value)
+            in_all_voices, prev_tup, off_beat = found.get(key, (set(), False, False))
+            in_all_voices.update(in_voice)
+            found[key] = (
+                in_all_voices,
+                prev_tup or has_tup,
+                off_beat or (i - start_of_run) % 5 != 0,
+            )
+
+    # Also try pairs of directly following 5-chord runs (e.g. 5+5 against a half note)
+    singles = list(found.items())
+    combined: dict[frozenset[int], tuple[str, bool, bool]] = {
+        frozenset(indices): (value, has_tup, off_beat)
+        for (_, value), (indices, has_tup, off_beat) in singles
+    }
+    for (places, value), (indices, has_tup, off_beat) in singles:
+        voices = {symbols[index].position for index in indices}
+        next_place = next(
+            (
+                place
+                for place in range(places[-1] + 1, len(measure))
+                if any(voice in voices for voice, _, _ in measure[place])
+            ),
+            None,
+        )
+        for (next_places, next_value), (next_indices, next_tup, _) in singles:
+            if (
+                next_value == value
+                and next_places[0] == next_place
+                and not (indices & next_indices)
+                and {symbols[index].position for index in next_indices} == voices
+            ):
+                merged = frozenset(indices | next_indices)
+                combined.setdefault(merged, (value, has_tup or next_tup, off_beat))
+    return sorted(
+        [(idx, val, has_tup, ob) for idx, (val, has_tup, ob) in combined.items()],
+        key=lambda item: sorted(item[0]),
+    )
+
+
+def _choose_quintuplets(
+    measure: Measure, symbols: list[EncodedSymbol], expected: Fraction | None = None
+) -> list[tuple[frozenset[int], str, bool]]:
+    """
+    Restore 5:4 quintuplets in a broken measure when doing so eliminates ALL breaks
+    in the measure and (when expected length is known) brings affected voices to
+    exact expected duration.
+    """
+    breaks = _count_breaks(measure)
+    if breaks[0] == 0 or _get_length(measure) > _MAX_MEASURE_LENGTH:
+        return []
+    fives = _find_fives(measure, symbols)
+    if not fives:
+        return []
+    chosen: list[tuple[frozenset[int], str, bool]] = []
+    overrides: dict[int, Fraction] = {}
+    while True:
+        trials: list[
+            tuple[
+                tuple[int, Fraction],
+                bool,
+                bool,
+                list[int],
+                frozenset[int],
+                str,
+                bool,
+                dict[int, Fraction],
+            ]
+        ] = []
+        for indices, value, has_tup, off_beat in fives:
+            if any(i in overrides for i in indices):
+                continue
+            q_dur = Fraction(4, 5 * int(value))
+            next_overrides = {**overrides, **dict.fromkeys(indices, q_dur)}
+            cand_breaks = _count_breaks(measure, overrides=next_overrides)
+            if cand_breaks[0] < breaks[0] or (
+                cand_breaks[0] == breaks[0] and cand_breaks[1] < breaks[1]
+            ):
+                trials.append((
+                    cand_breaks,
+                    not has_tup,
+                    off_beat,
+                    sorted(indices),
+                    indices,
+                    value,
+                    has_tup,
+                    next_overrides,
+                ))
+        if not trials:
+            break
+        best_breaks, _, _, _, best_idx, best_val, best_tup, best_ov = min(
+            trials, key=lambda t: t[:4]
+        )
+        chosen.append((best_idx, best_val, best_tup))
+        overrides, breaks = best_ov, best_breaks
+        if breaks[0] == 0:
+            break
+
+    if not chosen or breaks[0] != 0:
+        return []
+    if expected is not None:
+        affected_voices = {
+            voice for chord in measure for voice, _, index in chord if index in overrides
+        }
+        after = _voice_durations(measure, overrides=overrides)
+        if any(after.get(v, Fraction(0)) != expected for v in affected_voices):
+            return []
+    return chosen
+
+
+def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
+    """
+    Restore 5:4 quintuplets whose symbols were misclassified as 3:2 triplets (e.g.
+    five 16th triplets = 5/24 or four triplets + one plain 16th = 11/48 against a
+    quarter note) or left plain without their "5".
+    """
+    measures = _split_into_measures(symbols)
+    expected = _expected_measure_lengths(symbols, measures)
+    chosen_per_measure = [
+        _choose_quintuplets(measure, symbols, exp)
+        for measure, exp in zip(measures, expected, strict=True)
+    ]
+    plain_counts: Counter[str] = Counter()
+    for in_measure in chosen_per_measure:
+        for indices, value, has_tup in in_measure:
+            if not has_tup:
+                # Count distinct 5-chord beat groups for purely plain runs
+                plain_counts[value] += max(1, len(indices) // 5)
+
+    quintuplets = {
+        index
+        for in_measure in chosen_per_measure
+        for indices, value, has_tup in in_measure
+        if has_tup or plain_counts[value] >= _MIN_PLAIN_QUINTUPLETS_ON_A_PAGE
+        for index in indices
+    }
+    if not quintuplets:
+        return symbols
+    return [
+        symbol.as_quintuplet() if i in quintuplets else symbol for i, symbol in enumerate(symbols)
+    ]
+
+
 def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     """
-    Takes the symbols of one voice of a page and returns them with the triplets
-    which were read as plain notes restored.
+    Takes the symbols of one voice of a page and returns them with unmarked triplets
+    and misclassified/unmarked quintuplets restored.
     """
+    symbols = _restore_quintuplets(symbols)
     measures = _split_into_measures(symbols)
     expected = _expected_measure_lengths(symbols, measures)
     chosen = [

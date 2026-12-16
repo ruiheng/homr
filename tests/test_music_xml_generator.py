@@ -23,6 +23,7 @@ from homr.music_xml_generator import (
     generate_xml,
     last_time_signatures,
 )
+from homr.transformer.decoder_inference import _trim_degenerate_tail
 from homr.transformer.vocabulary import MULTIREST, EncodedSymbol, remove_duplicated_symbols
 from tests.music_xml_model import apply, read_part
 from training.omr_datasets.music_xml_parser import music_xml_string_to_tokens
@@ -2299,3 +2300,60 @@ barline . . . . ."""
             XmlGeneratorArguments(), [read_token_lines(mixed_chord.splitlines())], ""
         )
         self.assertEqual(_times(xml), [("6", "8")])
+
+    def test_solo_half_rest_exceeding_short_meter_normalizes_to_measure_rest(self) -> None:
+        """In 1/4 time, a solo half rest (2 beats > 1 beat) is a misread whole-measure rest."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature2/4 . . . . .
+note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_4 D5 _ _ _ upper&note_4 G2 _ _ _ lower
+barline . . . . .
+timeSignature1/4 . . . . .
+rest_2 _ _ _ _ upper&rest_2 _ _ _ _ lower
+barline . . . . .
+timeSignature2/4 . . . . .
+rest_2 _ _ _ _ upper&rest_2 _ _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        measures = xml.findall("part/measure")
+        self.assertEqual(len(measures), 3)
+        div = int(measures[0].findtext("attributes/divisions") or "1")
+        # Bar 2 (1/4): solo half rest normalized to 1-beat whole-measure rest
+        m2_notes = measures[1].findall("note")
+        self.assertEqual(len(m2_notes), 2)
+        for n in m2_notes:
+            self.assertEqual(n.find("rest").get("measure"), "yes")
+            self.assertEqual(int(n.findtext("duration") or "0"), div)
+        # Bar 3 (2/4): solo half rest fits 2/4 exactly -> kept as plain half rest
+        m3_notes = measures[2].findall("note")
+        for n in m3_notes:
+            self.assertIsNone(n.find("rest").get("measure"))
+            self.assertEqual(int(n.findtext("duration") or "0"), 2 * div)
+
+    def test_degenerate_decoder_tail_guard(self) -> None:
+        """Autoregressive repetition loops (period 1..4) without barlines are trimmed."""
+        prefix = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("note_4", "C5", "_", "_", "_", "upper"),
+        ]
+        stuck = [EncodedSymbol("note_16", "A6", "_", "_", "_", "upper")] * 36
+        trimmed = _trim_degenerate_tail(prefix + stuck)
+        self.assertIsNotNone(trimmed)
+        assert trimmed is not None
+        self.assertEqual(len(trimmed), len(prefix) + 1)
+
+        # Period-2 oscillation (36 notes = 18 pairs) trims to 1 pair
+        osc = [
+            EncodedSymbol("note_32", "F6" if i % 2 == 0 else "A6", "_", "_", "_", "upper")
+            for i in range(36)
+        ]
+        trimmed_osc = _trim_degenerate_tail(prefix + osc)
+        self.assertIsNotNone(trimmed_osc)
+        assert trimmed_osc is not None
+        self.assertEqual(len(trimmed_osc), len(prefix) + 2)
+
+        # Normal 32-note repetition (< 36) is untouched
+        self.assertIsNone(_trim_degenerate_tail(prefix + stuck[:32]))
+        # Barline inside the tail prevents triggering
+        with_bar = stuck[:18] + [EncodedSymbol("barline")] + stuck[:18]
+        self.assertIsNone(_trim_degenerate_tail(prefix + with_bar))

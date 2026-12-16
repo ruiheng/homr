@@ -315,17 +315,29 @@ class PartBuilder:
             cursor += dur
 
     def mark_whole_measure_rests(self) -> None:
-        """A whole rest alone in its staff fills the measure in any meter, e.g. 9/8."""
+        """A whole rest alone in its staff fills the measure in any meter, e.g. 9/8.
+
+        A solo plain half rest whose duration exceeds the full measure (e.g. in 1/4
+        or 3/8) is a misread whole-measure rest (hanging vs. sitting bar rest) and is
+        normalized the same way.
+        """
+        full = self.divisions(self.nominator)
         for staff in {n.staff for n in self.measure.notes()}:
             notes = [n for n in self.measure.notes() if n.staff == staff and not n.is_grace]
             if len(notes) != 1:
                 continue
             rest = notes[0]
-            is_whole_rest = rest.is_rest and rest.type == "whole" and rest.dots == 0
-            if is_whole_rest and rest.time_modification is None:
+            if not rest.is_rest or rest.dots != 0 or rest.time_modification is not None:
+                continue
+            if rest.type == "whole" or (
+                rest.type == "half"
+                and full > 0
+                and rest.duration is not None
+                and rest.duration > full
+            ):
                 rest.is_measure_rest = True
                 rest.start = 0
-                rest.duration = self.divisions(self.nominator)
+                rest.duration = full
 
     def align_measure_rests_to_siblings(self) -> None:
         """Shorten whole-measure rests in an incomplete bar to match sounding staves."""

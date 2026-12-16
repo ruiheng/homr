@@ -16,6 +16,7 @@ MULTIREST = "rest_2m"  # all multirests, the digit reader reads the number of me
 
 VALID_TIME_SIGNATURE_DENOMINATORS = [1, 2, 3, 4, 6, 8, 12, 16, 32, 48]
 _TRIPLET_BASE_DURATIONS = frozenset({2, 4, 8, 16, 32, 64})
+_QUINTUPLET_BASE_DURATIONS = frozenset({4, 8, 16, 32})
 DYNAMICS = [
     "pppp",
     "ppp",
@@ -493,6 +494,20 @@ class EncodedSymbol:
             return self
         result = copy.copy(self)
         result.rhythm = f"{match[1]}_{duration * 3 // 2}"
+        result._duration = None
+        return result
+
+    def as_quintuplet(self) -> "EncodedSymbol":
+        """Convert a plain or triplet note/rest of base {4, 8, 16, 32} to a 5:4 quintuplet."""
+        base_symbol = self.remove_tuplet()
+        match = re.match(r"(note|rest)_(\d+)$", base_symbol.rhythm)
+        if not match:
+            return self
+        duration = int(match[2])
+        if duration not in _QUINTUPLET_BASE_DURATIONS:
+            return self
+        result = copy.copy(self)
+        result.rhythm = f"{match[1]}_{duration * 5 // 4}"
         result._duration = None
         return result
 

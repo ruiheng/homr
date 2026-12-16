@@ -6,8 +6,44 @@ import onnxruntime as ort
 from homr.onnx_providers import gpu_providers
 from homr.simple_logging import eprint
 from homr.transformer.configs import Config
-from homr.transformer.vocabulary import EncodedSymbol
+from homr.transformer.vocabulary import EncodedSymbol, is_barline_or_repeat
 from homr.type_definitions import NDArray
+
+_DEGENERATE_MIN_TAIL = 36
+_DEGENERATE_MAX_PERIOD = 4
+
+
+def _trim_degenerate_tail(
+    symbols: list[EncodedSymbol],
+    min_tail: int = _DEGENERATE_MIN_TAIL,
+    max_period: int = _DEGENERATE_MAX_PERIOD,
+) -> list[EncodedSymbol] | None:
+    """Detect a stalled autoregressive repetition loop (period 1..max_period) with no barlines.
+
+    Returns the symbol list trimmed to a single cycle of the repeated tail when a
+    degenerate loop is detected, or None otherwise.
+    """
+    n = len(symbols)
+    if n < min_tail:
+        return None
+    tail = symbols[n - min_tail :]
+    if any(is_barline_or_repeat(s) for s in tail):
+        return None
+    keys = [(s.rhythm, s.pitch, s.lift, s.position) for s in tail]
+    for period in range(1, max_period + 1):
+        if all(keys[i] == keys[i - period] for i in range(period, min_tail)):
+            cycle = keys[-period:]
+            # Walk back from the end of symbols to find where this periodic run started
+            pos = n
+            while pos >= period:
+                if any(is_barline_or_repeat(s) for s in symbols[pos - period : pos]):
+                    break
+                cur = [(s.rhythm, s.pitch, s.lift, s.position) for s in symbols[pos - period : pos]]
+                if cur != cycle:
+                    break
+                pos -= period
+            return symbols[: pos + period]
+    return None
 
 
 class ScoreDecoder:
@@ -143,6 +179,13 @@ class ScoreDecoder:
                 coordinates=attention,
             )
             symbols.append(symbol)
+            trimmed = _trim_degenerate_tail(symbols)
+            if trimmed is not None:
+                eprint(
+                    f"Stopping degenerate decoder repetition loop at step {step + 1} "
+                    f"(trimmed {len(symbols) - len(trimmed)} repeated symbols)"
+                )
+                return trimmed
 
             out_lift = np.concatenate((out_lift, lift_sample), axis=-1)
             out_pitch = np.concatenate((out_pitch, pitch_sample), axis=-1)

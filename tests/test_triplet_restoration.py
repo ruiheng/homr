@@ -306,3 +306,59 @@ barline . . . . ."""
         measures = _split_into_measures(voice)
         expected = _expected_measure_lengths(voice, measures)
         self.assertEqual(expected[:2], [Fraction(3, 4), Fraction(3, 4)])
+
+    def test_misclassified_triplet_quintuplets_restore_to_five_over_four(self) -> None:
+        """
+        5x note_24 (5/24) and 4x note_24 + 1x note_16 (11/48) against quarter notes
+        are misclassified 5:4 quintuplets (kpj205v2 / xy8m2d2b) and must restore to note_20.
+        """
+        header_24 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature2/4 . . . . ."""
+        bar_5_5 = """rest_24 _ _ _ _ upper&note_4 E3 _ _ _ lower
+note_24 G4 _ _ _ upper
+note_24 D4 _ _ _ upper
+note_24 D4 _ _ _ upper
+note_24 G4 _ _ _ upper
+rest_24 _ _ _ _ upper&note_4 A3 _ _ _ lower
+note_24 D5 _ _ _ upper
+note_24 A4 _ _ _ upper
+note_24 D5 _ _ _ upper
+note_16 G5 _ _ _ upper
+barline . . . . ."""
+        voice = _voice(header_24, bar_5_5)
+        result = restore_unmarked_triplets(voice)
+        self.assertEqual(
+            _rhythms(result, "upper"),
+            ["rest_20", "note_20", "note_20", "note_20", "note_20"] * 2,
+        )
+        self.assertEqual(_rhythms(result, "lower"), ["note_4", "note_4"])
+
+    def test_plain_quintuplets_require_two_beat_groups_on_page(self) -> None:
+        """An isolated plain 5-note beat is left alone, while a 5+5 bar restores to note_20."""
+        header_24 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature2/4 . . . . ."""
+        single_five = """note_16 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_16 D5 _ _ _ upper
+note_16 E5 _ _ _ upper
+note_16 F5 _ _ _ upper
+note_16 G5 _ _ _ upper
+note_4 A5 _ _ _ upper&note_4 G2 _ _ _ lower
+barline . . . . ."""
+        pair_fives = """note_16 C5 _ _ _ upper&note_4 C3 _ _ _ lower
+note_16 D5 _ _ _ upper
+note_16 E5 _ _ _ upper
+note_16 F5 _ _ _ upper
+note_16 G5 _ _ _ upper
+note_16 A5 _ _ _ upper&note_4 G2 _ _ _ lower
+note_16 G5 _ _ _ upper
+note_16 F5 _ _ _ upper
+note_16 E5 _ _ _ upper
+note_16 D5 _ _ _ upper
+barline . . . . ."""
+        # Isolated single plain 5-note beat must NOT trigger quintuplet restoration
+        res_single = restore_unmarked_triplets(_voice(header_24, single_five))
+        self.assertEqual(_rhythms(res_single, "upper"), ["note_16"] * 5 + ["note_4"])
+        # Two plain 5-note beats (5+5) achieve 0 breaks and exact 2/4 -> restore to note_20
+        res_pair = restore_unmarked_triplets(_voice(header_24, pair_fives))
+        self.assertEqual(_rhythms(res_pair, "upper"), ["note_20"] * 10)
