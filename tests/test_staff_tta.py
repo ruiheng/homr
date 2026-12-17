@@ -1,6 +1,9 @@
+import os
 import unittest
 from fractions import Fraction
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 from homr.debug import Debug
@@ -8,6 +11,11 @@ from homr.model import MultiStaff, Staff, StaffPoint
 from homr.music_xml import model as xml_model
 from homr.music_xml.builder import PartBuilder
 from homr.music_xml.tokens import SymbolChord, _split_measures, split_mixed_chords
+from homr.segmentation.inference_segnet import (
+    _extract_gray_patch_3ch,
+    _segnet_worker_count,
+    extract_patch,
+)
 from homr.staff_regions import StaffRegions
 from homr.staff_tta import (
     KvTraceSession,
@@ -326,6 +334,73 @@ class TestRefineAnomalousStaffs(unittest.TestCase):
         # Only staff 1 was retried, and only once (short-circuited after View 1 became clean).
         self.assertEqual(calls, [1])
         self.assertEqual(out[0, 0], clean_s0)
+        self.assertEqual(out[1, 0], fixed_s1)
+
+    def test_parallel_tta_batches_spec_rounds_and_short_circuits_clean_staff(self) -> None:
+        page = np.full((1200, 1700), 255, dtype=np.uint8)
+        debug = Debug(page, "batch_tta.png", debug=False)
+        st0 = _make_grand_staff(y_top=120.0)
+        st1 = _make_grand_staff(y_top=520.0)
+        ms = [MultiStaff([st0], []), MultiStaff([st1], [])]
+        bad_s0 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            EncodedSymbol("timeSignature_4/4"),
+            *_make_bar(["note_4", "note_4", "note_4"], ["note_4"] * 4),
+        ]
+        bad_s1 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            *_make_bar(["note_4", "note_4", "note_4"], ["note_4"] * 4),
+        ]
+        fixed_s0 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            EncodedSymbol("timeSignature_4/4"),
+            *_make_bar(["note_4"] * 4, ["note_4"] * 4),
+        ]
+        fixed_s1 = [
+            EncodedSymbol("clef_G2", position="upper"),
+            EncodedSymbol("chord"),
+            EncodedSymbol("clef_F4", position="lower"),
+            *_make_bar(["note_4"] * 4, ["note_4"] * 4),
+        ]
+        raw = {(0, 0): bad_s0, (1, 0): bad_s1}
+        batch_rounds: list[list[int]] = []
+        single_calls: list[int] = []
+
+        def fake_batch(
+            batch: list[tuple[int, Staff, np.ndarray, Staff, object]],
+        ) -> list[list[EncodedSymbol]]:
+            idxs = [item[0] for item in batch]
+            batch_rounds.append(idxs)
+            # Round 1 fixes staff 0 only; staff 1 stays anomalous for Round 2.
+            return [fixed_s0 if idx == 0 else bad_s1 for idx in idxs]
+
+        def fake_single(
+            idx: int, _orig: Staff, _img: np.ndarray, _s: Staff, _tp: object
+        ) -> list[EncodedSymbol]:
+            single_calls.append(idx)
+            return fixed_s1
+
+        out = refine_anomalous_staffs(
+            debug,
+            ms,
+            [(0,), (0,)],
+            raw,
+            page,
+            StaffRegions(ms),
+            fake_single,
+            recognize_batch_fn=fake_batch,
+        )
+        # Round 1 batched both [0, 1]; Round 2 only ran staff 1 via single fallback.
+        self.assertEqual(len(batch_rounds), 1)
+        self.assertEqual(sorted(batch_rounds[0]), [0, 1])
+        self.assertEqual(single_calls, [1])
+        self.assertEqual(out[0, 0], fixed_s0)
         self.assertEqual(out[1, 0], fixed_s1)
 
 
@@ -907,6 +982,134 @@ class TestKvBranching(unittest.TestCase):
         self.assertEqual(notes[0].type, "quarter")
         pitched = [n for n in notes if n.pitch is not None]
         self.assertEqual([n.pitch.step for n in pitched if n.pitch is not None], ["E", "G"])
+
+    def test_deferred_cross_kv_and_empty_context_step_contract(self) -> None:
+        cfg = default_config
+        dec = ScoreDecoder.__new__(ScoreDecoder)
+        dec.config = cfg
+        dec.max_seq_len = 16
+        dec.eos_token = cfg.eos_token
+        dec.device = "cpu"
+        dec.device_id = 0
+        dec.output_names = []
+        dec.inv_rhythm_vocab = {v: k for k, v in cfg.rhythm_vocab.items()}
+        dec.inv_pitch_vocab = {v: k for k, v in cfg.pitch_vocab.items()}
+        dec.inv_lift_vocab = {v: k for k, v in cfg.lift_vocab.items()}
+        dec.inv_articulation_vocab = {v: k for k, v in cfg.articulation_vocab.items()}
+        dec.inv_slur_vocab = {v: k for k, v in cfg.slur_vocab.items()}
+        dec.inv_position_vocab = {v: k for k, v in cfg.position_vocab.items()}
+        dec.pitch_nonote_id = cfg.pitch_vocab[nonote]
+        dec.pitch_empty_id = cfg.pitch_vocab[empty]
+        dec.lift_nonote_id = cfg.lift_vocab[nonote]
+        dec.lift_empty_id = cfg.lift_vocab[empty]
+        dec.art_nonote_id = cfg.articulation_vocab[nonote]
+        dec.art_empty_id = cfg.articulation_vocab[empty]
+        dec.slur_nonote_id = cfg.slur_vocab[nonote]
+        dec.slur_empty_id = cfg.slur_vocab[empty]
+        dec.pos_nonote_id = cfg.position_vocab[nonote]
+
+        class _FakeOrtVal:
+            def __init__(self, arr: np.ndarray) -> None:
+                self._arr = arr
+
+            def numpy(self) -> np.ndarray:
+                return self._arr
+
+        cross_k = np.full((1, 8, 4, 2), 7.0, dtype=np.float32)
+        cross_v = np.full((1, 8, 4, 2), 9.0, dtype=np.float32)
+        dec.init_cache = lambda cache_len=0: (  # type: ignore[method-assign]
+            [_FakeOrtVal(np.zeros((1, 8, 0, 2), dtype=np.float32)) for _ in range(4)],
+            ["c0", "c1", "c2", "c3"],
+            ["o0", "o1", "o2", "o3"],
+        )
+
+        seen_ctx_lens: list[int] = []
+        seen_branch_caches: list[list[np.ndarray]] = []
+
+        def _logits(size: int, peak: int, second: tuple[int, float] | None = None) -> np.ndarray:
+            arr = np.full(size, -20.0, dtype=np.float32)
+            arr[peak] = 2.0
+            if second is not None:
+                arr[second[0]] = second[1]
+            return arr
+
+        def _run_step(step, _last, ctx, cache, _kin, _on):
+            seen_ctx_lens.append(int(ctx.shape[1]))
+            if step >= 1 and hasattr(cache[2], "numpy"):
+                seen_branch_caches.append([c.numpy() for c in cache])
+            next_self = np.full((1, 8, step + 1, 2), float(step + 1), dtype=np.float32)
+            next_cache = [
+                _FakeOrtVal(next_self),
+                _FakeOrtVal(next_self),
+                _FakeOrtVal(cross_k),
+                _FakeOrtVal(cross_v),
+            ]
+            if step == 0:
+                r = _logits(len(cfg.rhythm_vocab), cfg.rhythm_vocab["note_4"])
+            elif step == 1:
+                r = _logits(
+                    len(cfg.rhythm_vocab),
+                    cfg.rhythm_vocab["note_8"],
+                    (cfg.rhythm_vocab["note_4"], 1.5),
+                )
+            else:
+                r = _logits(len(cfg.rhythm_vocab), cfg.eos_token)
+            return (
+                next_cache,
+                r,
+                _logits(len(cfg.pitch_vocab), cfg.pitch_vocab["C5"]),
+                _logits(len(cfg.lift_vocab), cfg.lift_vocab[empty]),
+                _logits(len(cfg.position_vocab), cfg.position_vocab["upper"]),
+                _logits(len(cfg.articulation_vocab), cfg.articulation_vocab[empty]),
+                _logits(len(cfg.slur_vocab), cfg.slur_vocab[empty]),
+                np.array([[50.0, 50.0]], dtype=np.float32),
+            )
+
+        dec._run_step = _run_step  # type: ignore[method-assign]
+        ctx = np.ones((1, 4, 8), dtype=np.float32)
+        bar_starts: dict[int, DecoderSnapshot] = {}
+        syms, _trace, snaps = dec.generate_with_trace(
+            ctx,
+            bar_start_snapshots=bar_starts,
+            omit_cross_kv=True,
+        )
+        self.assertEqual([s.rhythm for s in syms], ["note_4", "note_8"])
+        # Step 0 receives full context (len=4); step >= 1 receives empty context (len=0).
+        self.assertEqual(seen_ctx_lens, [4, 0, 0])
+        self.assertIn(1, snaps)
+        snap1 = snaps[1]
+        self.assertTrue(snap1.cross_kv_omitted)
+        self.assertIsNotNone(snap1.cache[0])
+        self.assertIsNotNone(snap1.cache[1])
+        self.assertIsNone(snap1.cache[2])
+        self.assertIsNone(snap1.cache[3])
+
+        # Rehydrate via compute_cross_kv and branch cleanly.
+        cross_kv = dec.compute_cross_kv(ctx)
+        self.assertTrue(np.array_equal(cross_kv[2], cross_k))
+        self.assertTrue(np.array_equal(cross_kv[3], cross_v))
+        seen_branch_caches.clear()
+        branched = dec.branch_from_snapshot(
+            snap1, cfg.rhythm_vocab["note_4"], context=ctx, cross_kv=cross_kv
+        )
+        self.assertEqual([s.rhythm for s in branched], ["note_4", "note_4"])
+        self.assertTrue(np.array_equal(seen_branch_caches[0][2], cross_k))
+        self.assertTrue(np.array_equal(seen_branch_caches[0][3], cross_v))
+
+    def test_segnet_gray_patch_matches_bgr_extract_and_worker_count(self) -> None:
+        rng = np.random.default_rng(42)
+        gray = rng.integers(0, 256, size=(350, 340), dtype=np.uint8)
+        bgr_chw = np.transpose(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), (2, 0, 1)).astype(np.float32)
+        for y, x in [(0, 0), (30, 20), (300, 290)]:
+            got = _extract_gray_patch_3ch(gray, y, x, 320)
+            exp = extract_patch(bgr_chw, y, x, 320)
+            self.assertTrue(np.array_equal(got, exp))
+
+        self.assertEqual(1, _segnet_worker_count(use_gpu_inference=True))
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "4"}, clear=True):
+            self.assertEqual(4, _segnet_worker_count(use_gpu_inference=False))
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "4", "HOMR_SEGNET_WORKERS": "2"}, clear=True):
+            self.assertEqual(2, _segnet_worker_count(use_gpu_inference=False))
 
 
 if __name__ == "__main__":

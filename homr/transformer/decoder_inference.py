@@ -39,12 +39,22 @@ class DecodeTraceStep:
 
 @dataclass
 class DecoderSnapshot:
-    """Reusable KV-cache state immediately before executing `step`."""
+    """Reusable KV-cache state immediately before executing `step`.
+
+    When `cross_kv_omitted` is True, cross-attention slots (`(i & 3) >= 2`) are
+    stored as `None` to avoid retaining 40+ MB per staff during pass 1, and are
+    rehydrated on demand from a single step-0 cross-KV pass if KV branching runs.
+    """
 
     step: int
-    cache: list[NDArray]
+    cache: list[NDArray | None]
     prefix_symbols: list[EncodedSymbol]
     last_tokens: tuple[int, int, int, int, int]
+    cross_kv_omitted: bool = False
+
+
+def _is_cross_kv_index(idx: int) -> bool:
+    return (idx & 3) >= 2
 
 
 def _top_k_probs(logits: NDArray, k: int = 3) -> list[tuple[int, float]]:
@@ -52,7 +62,12 @@ def _top_k_probs(logits: NDArray, k: int = 3) -> list[tuple[int, float]]:
     shifted = arr - float(np.max(arr))
     exp = np.exp(shifted)
     probs = exp / float(np.sum(exp))
-    top_indices = np.argsort(probs)[::-1][:k]
+    n = len(probs)
+    if k >= n:
+        top_indices = np.argsort(probs)[::-1]
+    else:
+        part = np.argpartition(probs, n - k)[n - k :]
+        top_indices = part[np.argsort(probs[part])[::-1]]
     return [(int(idx), float(probs[int(idx)])) for idx in top_indices]
 
 
@@ -160,7 +175,7 @@ class ScoreDecoder:
         cache: list[Any] = list(cache_init)
         output_names = self.output_names + kv_output_names
         context = kwargs["context"]
-        context_reduced = context[:, :1]
+        context_empty = context[:, :0]
 
         nonote_id = int(nonote_tokens[0, -1])
         last_tokens: tuple[int, int, int, int, int] = (
@@ -173,7 +188,7 @@ class ScoreDecoder:
         symbols: list[EncodedSymbol] = []
 
         for step in range(self.max_seq_len):
-            ctx = context if step == 0 else context_reduced
+            ctx = context if step == 0 else context_empty
             cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
                 step, last_tokens, ctx, cache, kv_input_names, output_names
             )
@@ -281,6 +296,36 @@ class ScoreDecoder:
         )
         return sym, (r_id, p_next, l_next, a_next, s_next)
 
+    def compute_cross_kv(self, context: NDArray) -> list[NDArray | None]:
+        """Compute constant cross-attention K/V tensors once via step 0."""
+        cache_init, kv_input_names, kv_output_names = self.init_cache()
+        output_names = self.output_names + kv_output_names
+        cache, *_ = self._run_step(
+            0, (1, 0, 0, 0, 0), context, list(cache_init), kv_input_names, output_names
+        )
+        return [
+            c.numpy().copy() if _is_cross_kv_index(i) else None for i, c in enumerate(cache)
+        ]
+
+    def _materialize_snapshot_cache(
+        self,
+        snapshot: DecoderSnapshot,
+        context: NDArray,
+        cross_kv: list[NDArray | None] | None = None,
+    ) -> list[Any]:
+        resolved_cross = cross_kv
+        if snapshot.cross_kv_omitted and resolved_cross is None:
+            resolved_cross = self.compute_cross_kv(context)
+        out: list[Any] = []
+        for idx, arr in enumerate(snapshot.cache):
+            src = arr
+            if src is None:
+                if resolved_cross is None or idx >= len(resolved_cross) or resolved_cross[idx] is None:
+                    raise ValueError(f"Missing cross-attention KV tensor at cache slot {idx}")
+                src = resolved_cross[idx]
+            out.append(ort.OrtValue.ortvalue_from_numpy(src, self.device, self.device_id))
+        return out
+
     def generate_with_trace(
         self,
         context: NDArray,
@@ -291,18 +336,42 @@ class ScoreDecoder:
         eligible_token_fn: Callable[[str], bool] | None = None,
         eligible_pair_fn: Callable[[str, str], bool] | None = None,
         bar_start_snapshots: dict[int, DecoderSnapshot] | None = None,
+        omit_cross_kv: bool = False,
     ) -> tuple[list[EncodedSymbol], list[DecodeTraceStep], dict[int, DecoderSnapshot]]:
         """Greedy decode recording per-step rhythm confidence and bounded KV snapshots."""
         cache_init, kv_input_names, kv_output_names = self.init_cache()
         cache: list[Any] = list(cache_init)
         output_names = self.output_names + kv_output_names
-        context_reduced = context[:, :1]
+        context_empty = context[:, :0]
 
         symbols: list[EncodedSymbol] = []
         trace: list[DecodeTraceStep] = []
         snapshots: dict[int, DecoderSnapshot] = {}
         snap_margins: dict[int, float] = {}
         last_tokens: tuple[int, int, int, int, int] = (1, 0, 0, 0, 0)
+        # Cross-attention K/V is constant after step 0; capture at most once per staff
+        # (or omit completely when `omit_cross_kv=True` to keep pass-1 RAM tiny).
+        shared_cross_kv: dict[int, NDArray] | None = None
+
+        def _capture_cache(step_idx: int, pre_cache: list[Any]) -> tuple[list[NDArray | None], bool]:
+            if step_idx == 0:
+                return [c.numpy().copy() for c in pre_cache], False
+            if omit_cross_kv:
+                return [
+                    None if _is_cross_kv_index(i) else c.numpy().copy()
+                    for i, c in enumerate(pre_cache)
+                ], True
+            nonlocal shared_cross_kv
+            if shared_cross_kv is None:
+                shared_cross_kv = {
+                    i: c.numpy().copy()
+                    for i, c in enumerate(pre_cache)
+                    if _is_cross_kv_index(i)
+                }
+            return [
+                shared_cross_kv[i] if _is_cross_kv_index(i) else c.numpy().copy()
+                for i, c in enumerate(pre_cache)
+            ], False
 
         for step in range(self.max_seq_len):
             # Capture pre-step cache only if this step could be a snapshot candidate;
@@ -313,13 +382,15 @@ class ScoreDecoder:
             if bar_start_snapshots is not None and (
                 step == 0 or (symbols and is_barline_or_repeat(symbols[-1]))
             ):
+                snap_cache, omitted = _capture_cache(step, pre_cache)
                 bar_start_snapshots[step] = DecoderSnapshot(
                     step=step,
-                    cache=[c.numpy().copy() for c in pre_cache],
+                    cache=snap_cache,
                     prefix_symbols=list(symbols),
                     last_tokens=pre_tokens,
+                    cross_kv_omitted=omitted,
                 )
-            ctx = context if step == 0 else context_reduced
+            ctx = context if step == 0 else context_empty
             cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
                 step, last_tokens, ctx, cache, kv_input_names, output_names
             )
@@ -362,11 +433,13 @@ class ScoreDecoder:
                     if evict_step is not None:
                         del snapshots[evict_step]
                         del snap_margins[evict_step]
+                    snap_cache, omitted = _capture_cache(step, pre_cache)
                     snapshots[step] = DecoderSnapshot(
                         step=step,
-                        cache=[c.numpy().copy() for c in pre_cache],
+                        cache=snap_cache,
                         prefix_symbols=list(symbols),
                         last_tokens=pre_tokens,
+                        cross_kv_omitted=omitted,
                     )
                     snap_margins[step] = margin
 
@@ -397,21 +470,19 @@ class ScoreDecoder:
         *,
         context: NDArray,
         stop_after_barlines: int | None = None,
+        cross_kv: list[NDArray | None] | None = None,
     ) -> list[EncodedSymbol]:
         """Resume greedy decoding from `snapshot`, forcing `forced_rhythm_id` at `snapshot.step`."""
         _, kv_input_names, kv_output_names = self.init_cache()
         output_names = self.output_names + kv_output_names
-        context_reduced = context[:, :1]
-        cache: list[Any] = [
-            ort.OrtValue.ortvalue_from_numpy(arr, self.device, self.device_id)
-            for arr in snapshot.cache
-        ]
+        context_empty = context[:, :0]
+        cache: list[Any] = self._materialize_snapshot_cache(snapshot, context, cross_kv)
         symbols = list(snapshot.prefix_symbols)
         last_tokens = snapshot.last_tokens
         emitted_barlines = 0
 
         for step in range(snapshot.step, self.max_seq_len):
-            ctx = context if step == 0 else context_reduced
+            ctx = context if step == 0 else context_empty
             cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
                 step, last_tokens, ctx, cache, kv_input_names, output_names
             )
@@ -457,6 +528,7 @@ class ScoreDecoder:
         eligible_pair_fn: Callable[[str, str], bool] | None = None,
         expected_barline_x: float | None = None,
         barline_x_tol: float = 40.0,
+        cross_kv: list[NDArray | None] | None = None,
     ) -> list[tuple[float, list[EncodedSymbol]]]:
         """Constrained beam search for one musical bar starting at `snapshot`.
 
@@ -469,11 +541,8 @@ class ScoreDecoder:
             return []
         _, kv_input_names, kv_output_names = self.init_cache()
         output_names = self.output_names + kv_output_names
-        context_reduced = context[:, :1]
-        init_cache: list[Any] = [
-            ort.OrtValue.ortvalue_from_numpy(arr, self.device, self.device_id)
-            for arr in snapshot.cache
-        ]
+        context_empty = context[:, :0]
+        init_cache: list[Any] = self._materialize_snapshot_cache(snapshot, context, cross_kv)
         # Beam state: (cum_log_prob, last_tokens, cache, bar_symbols)
         active: list[
             tuple[float, tuple[int, int, int, int, int], list[Any], list[EncodedSymbol]]
@@ -484,7 +553,7 @@ class ScoreDecoder:
         for step in range(snapshot.step, end_step):
             if not active or len(completed) >= max_completed:
                 break
-            ctx = context if step == 0 else context_reduced
+            ctx = context if step == 0 else context_empty
             next_active: list[
                 tuple[float, tuple[int, int, int, int, int], list[Any], list[EncodedSymbol]]
             ] = []

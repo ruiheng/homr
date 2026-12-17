@@ -38,6 +38,7 @@ from homr.staff_tta import (
 from homr.system_repair import _layout, find_missed_grandstaff_merges
 from homr.transformer.configs import Config, default_config
 from homr.transformer.decoder_inference import DecoderSnapshot
+from homr.transformer.staff2score import Staff2Score, TracedStaffPrediction
 from homr.transformer.vocabulary import EncodedSymbol, remove_duplicated_symbols
 from homr.triplet_restoration import restore_unmarked_triplets
 from homr.type_definitions import NDArray
@@ -337,6 +338,25 @@ def _staff_worker_count(config: Config, task_count: int) -> int:
     return max(1, min(task_count, 4, budget))
 
 
+def _predict_staff_for_parsing(
+    model: Staff2Score,
+    staff_image: NDArray,
+    *,
+    capture_trace: bool,
+) -> tuple[list[EncodedSymbol], NDArray, TracedStaffPrediction | None]:
+    if capture_trace:
+        pred = model.predict_with_trace_and_context(
+            staff_image,
+            snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
+            min_alt_prob=_KV_MIN_ALT_PROB,
+            max_snapshots=_KV_MAX_SNAPSHOTS,
+            eligible_pair_fn=is_compatible_rhythmic_branch,
+        )
+        return pred.symbols, pred.context, pred
+    raw_syms, ctx = model.predict_with_context(staff_image)
+    return raw_syms, ctx, None
+
+
 def _recognize_prepared_staff(
     debug: Debug,
     index: int,
@@ -348,11 +368,19 @@ def _recognize_prepared_staff(
     *,
     write_debug: bool = True,
     encoded_contexts: dict[int, tuple[NDArray, NDArray]] | None = None,
+    traced_predictions: dict[int, tuple[NDArray, TracedStaffPrediction]] | None = None,
 ) -> list[EncodedSymbol]:
     eprint("Running TrOmr inference on staff image", index)
-    if encoded_contexts is not None:
-        raw_syms, ctx = get_inference(config).predict_with_context(staff_image)
-        encoded_contexts[id(staff_image)] = (staff_image, ctx)
+    if encoded_contexts is not None or traced_predictions is not None:
+        raw_syms, ctx, pred = _predict_staff_for_parsing(
+            get_inference(config),
+            staff_image,
+            capture_trace=(traced_predictions is not None),
+        )
+        if encoded_contexts is not None:
+            encoded_contexts[id(staff_image)] = (staff_image, ctx)
+        if traced_predictions is not None and pred is not None:
+            traced_predictions[id(staff_image)] = (staff_image, pred)
         result = raw_syms
     else:
         result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
@@ -370,37 +398,53 @@ def _recognize_prepared_batch(
     config: Config,
     page_to_input_image: PointMapping,
     encoded_contexts: dict[int, tuple[NDArray, NDArray]],
+    *,
+    traced_predictions: dict[int, tuple[NDArray, TracedStaffPrediction]] | None = None,
+    write_debug: bool = True,
 ) -> list[tuple[tuple[int, int], int, list[EncodedSymbol], NDArray, Staff, PointMapping]]:
     """Run TrOMR inference across prepared staffs (parallel on CPU), then postprocess in order."""
     if not tasks:
         return []
     workers = _staff_worker_count(config, len(tasks))
     model = get_inference(config)
+    capture_trace = traced_predictions is not None
 
     if workers > 1:
         for _, flat_idx, _, _, _ in tasks:
             eprint("Running TrOmr inference on staff image", flat_idx)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             raw_outputs = list(
-                executor.map(lambda item: model.predict_with_context(item[2]), tasks)
+                executor.map(
+                    lambda item: _predict_staff_for_parsing(
+                        model, item[2], capture_trace=capture_trace
+                    ),
+                    tasks,
+                )
             )
     else:
         raw_outputs = []
         for _, flat_idx, staff_image, _, _ in tasks:
             eprint("Running TrOmr inference on staff image", flat_idx)
-            raw_outputs.append(model.predict_with_context(staff_image))
+            raw_outputs.append(
+                _predict_staff_for_parsing(model, staff_image, capture_trace=capture_trace)
+            )
 
     completed: list[
         tuple[tuple[int, int], int, list[EncodedSymbol], NDArray, Staff, PointMapping]
     ] = []
-    for (key, flat_idx, staff_image, transformed_staff, staff_to_page), (raw_syms, ctx) in zip(
-        tasks, raw_outputs, strict=True
-    ):
+    for (key, flat_idx, staff_image, transformed_staff, staff_to_page), (
+        raw_syms,
+        ctx,
+        pred,
+    ) in zip(tasks, raw_outputs, strict=True):
         encoded_contexts[id(staff_image)] = (staff_image, ctx)
+        if traced_predictions is not None and pred is not None:
+            traced_predictions[id(staff_image)] = (staff_image, pred)
         processed = _postprocess_staff_symbols(
             raw_syms, staff_image, transformed_staff, staff_to_page, page_to_input_image
         )
-        _write_staff_output_debug(debug, flat_idx, staff_image, processed)
+        if write_debug:
+            _write_staff_output_debug(debug, flat_idx, staff_image, processed)
         completed.append((key, flat_idx, processed, staff_image, transformed_staff, staff_to_page))
     return completed
 
@@ -589,6 +633,9 @@ def parse_staffs(
     raw_results: dict[tuple[int, int], list[EncodedSymbol]] = {}
     prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
     encoded_contexts: dict[int, tuple[NDArray, NDArray]] = {}
+    traced_predictions: dict[int, tuple[NDArray, TracedStaffPrediction]] | None = (
+        {} if (enable_tta and selected_staff < 0) else None
+    )
     regions = StaffRegions(staffs)
     initial_tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]] = []
     for staff_index, row in enumerate(staffs):
@@ -613,7 +660,12 @@ def parse_staffs(
         transformed_staff,
         staff_to_page,
     ) in _recognize_prepared_batch(
-        debug, initial_tasks, config, page_to_input_image, encoded_contexts
+        debug,
+        initial_tasks,
+        config,
+        page_to_input_image,
+        encoded_contexts,
+        traced_predictions=traced_predictions,
     ):
         if len(result_staff) == 0:
             eprint("Skipping empty staff", flat_idx)
@@ -684,7 +736,12 @@ def parse_staffs(
                 transformed_staff,
                 staff_to_page,
             ) in _recognize_prepared_batch(
-                debug, reparse_tasks, config, page_to_input_image, encoded_contexts
+                debug,
+                reparse_tasks,
+                config,
+                page_to_input_image,
+                encoded_contexts,
+                traced_predictions=traced_predictions,
             ):
                 if len(result_staff) > 0:
                     new_raw[key] = result_staff
@@ -715,26 +772,50 @@ def parse_staffs(
 
         def _kv_trace(staff_img: NDArray) -> KvTraceSession:
             model = get_inference(config)
-            cached = encoded_contexts.get(id(staff_img))
-            if cached is not None and cached[0] is staff_img:
-                context = cached[1]
-            else:
-                context = model.encode_context(staff_img)
-            bar_starts: dict[int, DecoderSnapshot] = {}
-            syms, trace, snaps = model.decoder.generate_with_trace(
-                context,
-                snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
-                min_alt_prob=_KV_MIN_ALT_PROB,
-                max_snapshots=_KV_MAX_SNAPSHOTS,
-                eligible_pair_fn=is_compatible_rhythmic_branch,
-                bar_start_snapshots=bar_starts,
+            cached_pred = (
+                traced_predictions.get(id(staff_img)) if traced_predictions is not None else None
             )
+            if cached_pred is not None and cached_pred[0] is staff_img:
+                pred = cached_pred[1]
+                context = pred.context
+                syms = pred.symbols
+                trace = pred.trace
+                snaps = pred.snapshots
+                bar_starts = pred.bar_start_snapshots
+            else:
+                cached = encoded_contexts.get(id(staff_img))
+                if cached is not None and cached[0] is staff_img:
+                    context = cached[1]
+                else:
+                    context = model.encode_context(staff_img)
+                bar_starts = {}
+                syms, trace, snaps = model.decoder.generate_with_trace(
+                    context,
+                    snapshot_margin_threshold=_KV_SNAPSHOT_MARGIN_THRESHOLD,
+                    min_alt_prob=_KV_MIN_ALT_PROB,
+                    max_snapshots=_KV_MAX_SNAPSHOTS,
+                    eligible_pair_fn=is_compatible_rhythmic_branch,
+                    bar_start_snapshots=bar_starts,
+                    omit_cross_kv=True,
+                )
+
+            cross_kv_box: list[list[NDArray | None] | None] = [None]
+
+            def _get_cross_kv() -> list[NDArray | None]:
+                if cross_kv_box[0] is None:
+                    cross_kv_box[0] = model.decoder.compute_cross_kv(context)
+                return cross_kv_box[0]
+
             return KvTraceSession(
                 raw_symbols=syms,
                 trace=trace,
                 snapshots=snaps,
                 branch_fn=lambda snap, forced_id, stop_bars: model.decoder.branch_from_snapshot(
-                    snap, forced_id, context=context, stop_after_barlines=stop_bars
+                    snap,
+                    forced_id,
+                    context=context,
+                    stop_after_barlines=stop_bars,
+                    cross_kv=_get_cross_kv() if snap.cross_kv_omitted else None,
                 ),
                 bar_start_snapshots=bar_starts,
                 beam_bar_fn=lambda snap, max_steps, orig_x: model.decoder.beam_search_bar(
@@ -748,34 +829,60 @@ def parse_staffs(
                     eligible_pair_fn=is_compatible_rhythmic_branch,
                     expected_barline_x=orig_x,
                     barline_x_tol=_KV_BARLINE_X_TOLERANCE_PX,
+                    cross_kv=_get_cross_kv() if snap.cross_kv_omitted else None,
                 ),
             )
 
-        raw_results = refine_anomalous_staffs(
-            debug,
-            staffs,
-            parts,
-            raw_results,
-            image,
-            regions,
-            lambda idx, _orig_staff, var_img, var_staff, var_to_page: _recognize_prepared_staff(
+        def _tta_recognize_batch(
+            batch: list[tuple[int, Staff, NDArray, Staff, PointMapping]],
+        ) -> list[list[EncodedSymbol]]:
+            tasks = [
+                ((0, pos), idx, var_img, var_staff, var_to_page)
+                for pos, (idx, _orig_staff, var_img, var_staff, var_to_page) in enumerate(batch)
+            ]
+            completed = _recognize_prepared_batch(
                 debug,
-                idx,
-                var_img,
-                var_staff,
-                var_to_page,
+                tasks,
                 config,
                 page_to_input_image,
+                encoded_contexts,
+                traced_predictions=traced_predictions,
                 write_debug=False,
-                encoded_contexts=encoded_contexts,
-            ),
-            inherited_times=inherited_times,
-            prepared_base=prepared_base,
-            kv_trace_fn=_kv_trace,
-            postprocess_fn=lambda syms, s_img, s_tr, s_tp: _postprocess_staff_symbols(
-                syms, s_img, s_tr, s_tp, page_to_input_image
-            ),
-        )
+            )
+            return [item[2] for item in completed]
+
+        try:
+            raw_results = refine_anomalous_staffs(
+                debug,
+                staffs,
+                parts,
+                raw_results,
+                image,
+                regions,
+                lambda idx, _orig_staff, var_img, var_staff, var_to_page: _recognize_prepared_staff(
+                    debug,
+                    idx,
+                    var_img,
+                    var_staff,
+                    var_to_page,
+                    config,
+                    page_to_input_image,
+                    write_debug=False,
+                    encoded_contexts=encoded_contexts,
+                    traced_predictions=traced_predictions,
+                ),
+                inherited_times=inherited_times,
+                prepared_base=prepared_base,
+                kv_trace_fn=_kv_trace,
+                postprocess_fn=lambda syms, s_img, s_tr, s_tp: _postprocess_staff_symbols(
+                    syms, s_img, s_tr, s_tp, page_to_input_image
+                ),
+                recognize_batch_fn=_tta_recognize_batch,
+            )
+        finally:
+            if traced_predictions is not None:
+                traced_predictions.clear()
+            encoded_contexts.clear()
 
     # For simplicity we call every staff in a multi staff a voice,
     # even if it's part of a grand staff.

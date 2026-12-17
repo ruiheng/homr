@@ -1,6 +1,8 @@
 import hashlib
 import lzma
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
@@ -24,8 +26,34 @@ from homr.simple_logging import eprint
 from homr.type_definitions import NDArray
 
 
+def _segnet_worker_count(use_gpu_inference: bool) -> int:
+    """Choose CPU patch worker count within the process thread budget (1 on GPU)."""
+    if use_gpu_inference:
+        return 1
+    raw_override = os.environ.get("HOMR_SEGNET_WORKERS", "").strip()
+    if raw_override:
+        try:
+            return max(1, min(8, int(raw_override)))
+        except ValueError:
+            pass
+    budget = 0
+    for key in ("KD_ORT_THREADS", "ORT_INTRA_OP_NUM_THREADS", "OMP_NUM_THREADS"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            try:
+                parsed = int(val)
+                if parsed > 0:
+                    budget = parsed
+                    break
+            except ValueError:
+                pass
+    if budget <= 0:
+        budget = os.cpu_count() or 1
+    return max(1, min(8, budget))
+
+
 class Segnet:
-    def __init__(self, use_gpu_inference: bool) -> None:
+    def __init__(self, use_gpu_inference: bool, intra_op_threads: int | None = None) -> None:
         self.use_gpu = False
         if use_gpu_inference and (cuda_available() or rocm_available()):
             try:
@@ -72,22 +100,36 @@ class Segnet:
             eprint("No GPU execution provider available, running on the CPU instead")
             self.model = ort.InferenceSession(segnet_path_onnx_fp16)
             self.fp16 = True
+        elif intra_op_threads is not None and intra_op_threads > 0:
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = intra_op_threads
+            sess_options.inter_op_num_threads = 1
+            self.model = ort.InferenceSession(segnet_path_onnx, sess_options=sess_options)
+            self.fp16 = False
         else:
             self.model = ort.InferenceSession(segnet_path_onnx)
             self.fp16 = False
 
-        self.io_binding = self.model.io_binding()
+        self._thread_local = threading.local()
         self.device_id = 0
 
-    def run(self, input_data: NDArray) -> NDArray:
-        if self.fp16:
-            self.io_binding.bind_cpu_input("input", input_data.astype(np.float16))
-        else:
-            self.io_binding.bind_cpu_input("input", input_data.astype(np.float32))
+    def _get_io_binding(self) -> ort.IOBinding:
+        binding = getattr(self._thread_local, "io_binding", None)
+        if binding is None:
+            binding = self.model.io_binding()
+            self._thread_local.io_binding = binding
+        return binding
 
-        self.io_binding.bind_output("output", "cpu")
-        self.model.run_with_iobinding(self.io_binding)
-        out = self.io_binding.get_outputs()[0].numpy()
+    def run(self, input_data: NDArray) -> NDArray:
+        io_binding = self._get_io_binding()
+        if self.fp16:
+            io_binding.bind_cpu_input("input", input_data.astype(np.float16, copy=False))
+        else:
+            io_binding.bind_cpu_input("input", input_data.astype(np.float32, copy=False))
+
+        io_binding.bind_output("output", "cpu")
+        self.model.run_with_iobinding(io_binding)
+        out = io_binding.get_outputs()[0].numpy()
         return out
 
 
@@ -112,6 +154,19 @@ class ExtractResult:
 
 
 _segnet_inference: Segnet | None = None
+_segnet_inference_key: tuple[bool, int | None] | None = None
+
+
+def _extract_gray_patch_3ch(gray: NDArray, y: int, x: int, win_size: int) -> NDArray:
+    """Build a contiguous `(3, win_size, win_size)` float32 patch directly from 2D grayscale."""
+    h, w = gray.shape
+    patch2d = np.full((win_size, win_size), 255.0, dtype=np.float32)
+    y0 = max(y, 0)
+    x0 = max(x, 0)
+    y1 = min(y + win_size, h)
+    x1 = min(x + win_size, w)
+    patch2d[: y1 - y0, : x1 - x0] = gray[y0:y1, x0:x1]
+    return np.repeat(patch2d[np.newaxis, :, :], 3, axis=0)
 
 
 def extract_patch(image: NDArray, y: int, x: int, win_size: int) -> NDArray:
@@ -187,42 +242,67 @@ def inference(
     if step_size < 0:
         step_size = win_size // 2
 
-    global _segnet_inference  # noqa: PLW0603
-    if _segnet_inference is None:
-        _segnet_inference = Segnet(use_gpu_inference)
+    workers = _segnet_worker_count(use_gpu_inference)
+    intra_threads = 1 if (not use_gpu_inference and workers > 1) else None
+    key = (use_gpu_inference, intra_threads)
+    global _segnet_inference, _segnet_inference_key  # noqa: PLW0603
+    if _segnet_inference is None or _segnet_inference_key != key:
+        _segnet_inference = Segnet(use_gpu_inference, intra_op_threads=intra_threads)
+        _segnet_inference_key = key
 
-    image_org = cv2.cvtColor(image_org, cv2.COLOR_GRAY2BGR)
-    image = np.transpose(image_org, (2, 0, 1)).astype(np.float32)
+    is_gray = image_org.ndim == 2
+    if is_gray:
+        h, w = int(image_org.shape[0]), int(image_org.shape[1])
+        image_chw: NDArray | None = None
+    else:
+        image_chw = np.transpose(image_org, (2, 0, 1)).astype(np.float32)
+        _, h, w = image_chw.shape
 
-    c, h, w = image.shape
-    data: list[NDArray] = []
-    batch: list[NDArray] = []
-
+    coords: list[tuple[int, int]] = []
     for y_loop in range(0, max(h, win_size), step_size):
         y = min(y_loop, h - win_size)
         for x_loop in range(0, max(w, win_size), step_size):
             x = min(x_loop, w - win_size)
+            coords.append((y, x))
 
-            hop = extract_patch(image, y, x, win_size)
+    def _get_patch(coord: tuple[int, int]) -> NDArray:
+        y, x = coord
+        if is_gray:
+            return _extract_gray_patch_3ch(image_org, y, x, win_size)
+        assert image_chw is not None  # noqa: S101
+        return extract_patch(image_chw, y, x, win_size)
 
-            batch.append(hop)
+    segnet_model = _segnet_inference
+    data: list[NDArray] = []
+    if not use_gpu_inference and workers > 1 and len(coords) > 1:
+        # Parallel single-patch CPU inference avoids L2/L3 thrashing and intra-op barriers.
+        def _infer_single(coord: tuple[int, int]) -> NDArray:
+            patch = _get_patch(coord)[np.newaxis, :, :, :]
+            out = segnet_model.run(patch)[0]
+            return np.argmax(out, axis=0).astype(np.uint8)
 
+        with ThreadPoolExecutor(max_workers=min(workers, len(coords))) as executor:
+            data = list(executor.map(_infer_single, coords))
+        eprint(
+            f"Segnet Inference time: {perf_counter() - t0}; "
+            f"batch_size 1 (cpu workers={min(workers, len(coords))})"
+        )
+    else:
+        batch: list[NDArray] = []
+        for coord in coords:
+            batch.append(_get_patch(coord))
             if len(batch) == batch_size:
-                batch_out = _segnet_inference.run(np.stack(batch, axis=0))
+                batch_out = segnet_model.run(np.stack(batch, axis=0))
                 for out in batch_out:
-                    data.append(np.argmax(out, axis=0))
+                    data.append(np.argmax(out, axis=0).astype(np.uint8))
                 batch.clear()
+        if batch:
+            batch_out = segnet_model.run(np.stack(batch, axis=0))
+            for out in batch_out:
+                data.append(np.argmax(out, axis=0).astype(np.uint8))
+        eprint(f"Segnet Inference time: {perf_counter() - t0}; batch_size {batch_size}")
 
-    if batch:
-        batch_out = _segnet_inference.run(np.stack(batch, axis=0))
-        for out in batch_out:
-            data.append(np.argmax(out, axis=0))
-
-    eprint(f"Segnet Inference time: {perf_counter() - t0}; batch_size {batch_size}")
-
-    merged = merge_patches(
-        data, (int(image_org.shape[0]), int(image_org.shape[1])), win_size, step_size
-    )
+    merged = merge_patches(data, (h, w), win_size, step_size)
 
     stems_rests = (merged == 1).astype(np.uint8)
     notehead = (merged == 2).astype(np.uint8)
@@ -291,7 +371,8 @@ def extract(
                 f.write((file_hash + "\n").encode())
                 f.write((segmentation_version + "\n").encode())
 
-    original_image = cv2.resize(original_image, (staff.shape[1], staff.shape[0]))
+    if original_image.shape[0] != staff.shape[0] or original_image.shape[1] != staff.shape[1]:
+        original_image = cv2.resize(original_image, (staff.shape[1], staff.shape[0]))
 
     return ExtractResult(
         img_path, original_image, staff, symbols, stems_rests, notehead, clefs_keys

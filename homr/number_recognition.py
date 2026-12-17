@@ -327,9 +327,6 @@ def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> l
     lines = staff_lines(staff, gray.shape[0])
     if lines is None:
         return symbols
-    reader = _get_reader()
-    if reader is None:
-        return symbols
     time_signatures = [
         (symbol, x)
         for symbol in symbols
@@ -337,20 +334,26 @@ def read_numbers(gray: NDArray, symbols: list[EncodedSymbol], staff: Staff) -> l
         for x in [_symbol_x(symbol)]
         if x is not None
     ]
-    readings = reader.read([crop_at(gray, x, lines) for _, x in time_signatures])
-    for (symbol, _), reading in zip(time_signatures, readings, strict=True):
-        denominator = symbol.rhythm.split("/")[1]
-        # Both numbers must be read, they win over the transformer's beat type
-        if (
-            reading.numerator
-            and reading.denominator in READ_DENOMINATORS
-            and reading.probability_time_signature >= min_probability
-        ):
-            if str(reading.denominator) != denominator:
-                eprint("Beat type", denominator, "replaced by", reading)
-            symbol.rhythm = f"timeSignature{reading.numerator}/{reading.denominator}"
-        else:
-            eprint("Time signature not read", reading, "beat type", denominator)
+    if not time_signatures and staff.is_grandstaff:
+        return symbols
+    reader = _get_reader()
+    if reader is None:
+        return symbols
+    if time_signatures:
+        readings = reader.read([crop_at(gray, x, lines) for _, x in time_signatures])
+        for (symbol, _), reading in zip(time_signatures, readings, strict=True):
+            denominator = symbol.rhythm.split("/")[1]
+            # Both numbers must be read, they win over the transformer's beat type
+            if (
+                reading.numerator
+                and reading.denominator in READ_DENOMINATORS
+                and reading.probability_time_signature >= min_probability
+            ):
+                if str(reading.denominator) != denominator:
+                    eprint("Beat type", denominator, "replaced by", reading)
+                symbol.rhythm = f"timeSignature{reading.numerator}/{reading.denominator}"
+            else:
+                eprint("Time signature not read", reading, "beat type", denominator)
 
     if staff.is_grandstaff:
         return symbols

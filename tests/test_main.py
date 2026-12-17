@@ -1,10 +1,12 @@
 import fnmatch
+import io
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from homr.main import get_all_image_files_in_folder, main
+from homr.main import NoStaffDetectedError, get_all_image_files_in_folder, main
 
 
 class TestGetAllImageFilesInFolder(unittest.TestCase):
@@ -123,3 +125,63 @@ class TestPerPageMode(unittest.TestCase):
                 main()
             run_mock.assert_called_once()
             self.assertIs(run_mock.call_args.kwargs["merge"], False)
+
+
+class TestServeMode(unittest.TestCase):
+    def test_serve_mode_handles_multiple_jobs_errors_and_shutdown(self) -> None:
+        seen_calls: list[tuple[list[str], bool]] = []
+
+        def fake_run_homr(
+            images: list[str],
+            _config: object,
+            _xml_args: object,
+            *,
+            merge: bool = True,
+        ) -> None:
+            seen_calls.append((list(images), merge))
+            if images[0].endswith("empty.png"):
+                raise NoStaffDetectedError("No staffs found")
+            if images[0].endswith("boom.png"):
+                raise RuntimeError("corrupt")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_img = os.path.join(tmp, "ok.png")
+            empty_img = os.path.join(tmp, "empty.png")
+            boom_img = os.path.join(tmp, "boom.png")
+            for p in (ok_img, empty_img, boom_img):
+                with open(p, "wb") as fh:
+                    fh.write(b"png")
+
+            req_lines = "\n".join(
+                [
+                    json.dumps({"id": 1, "images": [ok_img], "perPage": True}),
+                    json.dumps({"id": 2, "images": [empty_img], "perPage": True}),
+                    json.dumps({"id": 3, "images": [boom_img], "perPage": False}),
+                    json.dumps({"cmd": "shutdown"}),
+                ]
+            ) + "\n"
+            fake_in = io.StringIO(req_lines)
+            fake_out = io.StringIO()
+            with (
+                mock.patch("sys.argv", ["homr", "--no-title", "--serve"]),
+                mock.patch("sys.stdin", fake_in),
+                mock.patch("sys.stdout", fake_out),
+                mock.patch("homr.main.download_weights"),
+                mock.patch("homr.main.run_homr", side_effect=fake_run_homr),
+            ):
+                main()
+
+            replies = [json.loads(line) for line in fake_out.getvalue().strip().splitlines()]
+            self.assertEqual(replies[0], {"ready": True})
+            self.assertEqual(replies[1], {"id": 1, "ok": True, "exitCode": 0})
+            self.assertEqual(replies[2]["id"], 2)
+            self.assertFalse(replies[2]["ok"])
+            self.assertEqual(replies[2]["exitCode"], 2)
+            self.assertEqual(replies[3]["id"], 3)
+            self.assertFalse(replies[3]["ok"])
+            self.assertEqual(replies[3]["exitCode"], 1)
+            self.assertEqual(replies[4], {"ok": True, "shutdown": True})
+            self.assertEqual(
+                seen_calls,
+                [([ok_img], False), ([empty_img], False), ([boom_img], True)],
+            )

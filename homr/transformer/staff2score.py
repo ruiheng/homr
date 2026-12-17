@@ -1,4 +1,6 @@
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
@@ -6,10 +8,25 @@ from PIL import Image
 
 from homr.simple_logging import eprint
 from homr.transformer.configs import Config
-from homr.transformer.decoder_inference import get_decoder
+from homr.transformer.decoder_inference import (
+    DecoderSnapshot,
+    DecodeTraceStep,
+    get_decoder,
+)
 from homr.transformer.encoder_inference import Encoder
 from homr.transformer.vocabulary import EncodedSymbol
 from homr.type_definitions import NDArray
+
+
+@dataclass
+class TracedStaffPrediction:
+    """Encoder context + greedy symbols + lightweight self-KV trace from one single pass."""
+
+    symbols: list[EncodedSymbol]
+    context: NDArray
+    trace: list[DecodeTraceStep]
+    snapshots: dict[int, DecoderSnapshot]
+    bar_start_snapshots: dict[int, DecoderSnapshot]
 
 
 class Staff2Score:
@@ -62,6 +79,37 @@ class Staff2Score:
         eprint(f"Inference Time Tromr: {perf_counter()-t0}")
 
         return out, context
+
+    def predict_with_trace_and_context(
+        self,
+        image: NDArray,
+        *,
+        snapshot_margin_threshold: float = 0.75,
+        min_alt_prob: float = 0.06,
+        max_snapshots: int = 16,
+        eligible_pair_fn: Callable[[str, str], bool] | None = None,
+    ) -> TracedStaffPrediction:
+        """Encode + greedy-decode once while recording lightweight self-KV snapshots."""
+        t0 = perf_counter()
+        context = self.encode_context(image)
+        bar_starts: dict[int, DecoderSnapshot] = {}
+        syms, trace, snaps = self.decoder.generate_with_trace(
+            context,
+            snapshot_margin_threshold=snapshot_margin_threshold,
+            min_alt_prob=min_alt_prob,
+            max_snapshots=max_snapshots,
+            eligible_pair_fn=eligible_pair_fn,
+            bar_start_snapshots=bar_starts,
+            omit_cross_kv=True,
+        )
+        eprint(f"Inference Time Tromr: {perf_counter()-t0}")
+        return TracedStaffPrediction(
+            symbols=syms,
+            context=context,
+            trace=trace,
+            snapshots=snaps,
+            bar_start_snapshots=bar_starts,
+        )
 
     def predict(self, image: NDArray) -> list[EncodedSymbol]:
         """

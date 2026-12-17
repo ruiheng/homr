@@ -1,5 +1,6 @@
 import argparse
 import glob
+import json
 import os
 import sys
 import traceback
@@ -104,8 +105,17 @@ def get_predictions(
         use_cache=enable_cache,
         use_gpu_inference=segnet_use_gpu,
     )
-    original_image = cv2.resize(original, (result.staff.shape[1], result.staff.shape[0]))
-    preprocessed_image = cv2.resize(preprocessed, (result.staff.shape[1], result.staff.shape[0]))
+    target_size = (result.staff.shape[1], result.staff.shape[0])
+    original_image = (
+        original
+        if original.shape[1] == target_size[0] and original.shape[0] == target_size[1]
+        else cv2.resize(original, target_size)
+    )
+    preprocessed_image = (
+        preprocessed
+        if preprocessed.shape[1] == target_size[0] and preprocessed.shape[0] == target_size[1]
+        else cv2.resize(preprocessed, target_size)
+    )
     return InputPredictions(
         original=original_image,
         preprocessed=preprocessed_image,
@@ -505,6 +515,59 @@ def run_homr(
         eprint(f"Saved the generated musicxml at {output_path}")
 
 
+def serve_homr(
+    config: ProcessingConfig,
+    xml_generator_args: XmlGeneratorArguments,
+    *,
+    default_per_page: bool = False,
+) -> None:
+    """Long-lived JSONL worker loop keeping Python + ONNX sessions warm across jobs."""
+    proto_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    def _reply(payload: dict[str, object]) -> None:
+        proto_out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        proto_out.flush()
+
+    try:
+        _reply({"ready": True})
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req_id: object = None
+            try:
+                req = json.loads(line)
+                if not isinstance(req, dict):
+                    raise InvalidProgramArgumentException("Serve request must be a JSON object")
+                if req.get("cmd") == "shutdown":
+                    _reply({"ok": True, "shutdown": True})
+                    break
+                req_id = req.get("id")
+                raw_images = req.get("images")
+                if not isinstance(raw_images, list) or not raw_images:
+                    raise InvalidProgramArgumentException("Serve request requires non-empty images")
+                per_page = bool(req.get("perPage", default_per_page))
+                images_to_run: list[str] = []
+                for item in raw_images:
+                    if not isinstance(item, str) or not os.path.isfile(item):
+                        raise InvalidProgramArgumentException(f"{item} is not a valid file")
+                    if item.lower().endswith(".pdf"):
+                        images_to_run += render_pdf_to_image(item)
+                    else:
+                        images_to_run.append(item)
+                run_homr(images_to_run, config, xml_generator_args, merge=not per_page)
+                _reply({"id": req_id, "ok": True, "exitCode": 0})
+            except (InvalidProgramArgumentException, NoStaffDetectedError) as exc:
+                eprint(str(exc))
+                _reply({"id": req_id, "ok": False, "exitCode": 2, "error": str(exc)})
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                _reply({"id": req_id, "ok": False, "exitCode": 1, "error": str(exc)})
+    finally:
+        sys.stdout = proto_out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="homer", description="An optical music recognition (OMR) system"
@@ -566,6 +629,11 @@ def main() -> None:
         help="Write one .musicxml per input image instead of merging multiple images, "
         + "while still inheriting time signatures across pages",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Run as a persistent JSONL worker over stdin/stdout to amortize startup cost",
+    )
 
     args = parser.parse_args()
 
@@ -612,6 +680,10 @@ def main() -> None:
         ort.set_default_logger_severity(2)
     else:
         ort.set_default_logger_severity(3)
+
+    if args.serve:
+        serve_homr(config, xml_generator_args, default_per_page=args.per_page)
+        return
 
     if not args.image:
         eprint("No image provided")

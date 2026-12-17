@@ -640,6 +640,11 @@ RecognizeStaffFn = Callable[
     list[EncodedSymbol],
 ]
 
+RecognizeStaffBatchFn = Callable[
+    [list[tuple[int, Staff, NDArray, Staff, PointMapping]]],
+    list[list[EncodedSymbol]],
+]
+
 BeamBarFn = Callable[
     [DecoderSnapshot, int, float | None],
     list[tuple[float, list[EncodedSymbol]]],
@@ -957,6 +962,7 @@ def refine_anomalous_staffs(
     prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] | None = None,
     kv_trace_fn: KvTraceFn | None = None,
     postprocess_fn: PostprocessRawFn | None = None,
+    recognize_batch_fn: RecognizeStaffBatchFn | None = None,
 ) -> dict[tuple[int, int], list[EncodedSymbol]]:
     """Re-parse only staffs with rhythmic anomalies and keep strictly better candidates."""
     if not raw_results or max_staffs <= 0 or (not specs and kv_trace_fn is None):
@@ -1016,8 +1022,23 @@ def refine_anomalous_staffs(
     anomalous.sort(key=lambda item: item[0], reverse=True)
     raw_gray = _extract_raw_gray(debug, image)
     updated = dict(raw_results)
+    selected = anomalous[:max_staffs]
 
-    for _, voice, key, expected, base_score in anomalous[:max_staffs]:
+    @dataclass
+    class _StaffTtaState:
+        voice: int
+        key: tuple[int, int]
+        s_flat_idx: int
+        staff: Staff
+        base_score: StaffScore
+        best_score: StaffScore
+        best_syms: list[EncodedSymbol]
+        best_spec_name: str | None
+        best_prepared: tuple[NDArray, Staff, PointMapping] | None
+        score_fn: Callable[[list[EncodedSymbol]], StaffScore]
+
+    states: list[_StaffTtaState] = []
+    for _, voice, key, expected, base_score in selected:
         keys = voice_keys[voice]
         idx_in_voice = keys.index(key)
         inherited_len = (
@@ -1026,12 +1047,6 @@ def refine_anomalous_staffs(
             else None
         )
         s_flat_idx, staff = staff_lookup[key]
-        best_score = base_score
-        best_syms = updated[key]
-        best_spec_name: str | None = None
-        best_prepared: tuple[NDArray, Staff, PointMapping] | None = (
-            prepared_base.get(key) if prepared_base is not None else None
-        )
 
         def _score_candidate(
             cand_syms: list[EncodedSymbol],
@@ -1056,62 +1071,124 @@ def refine_anomalous_staffs(
                 is_last_staff_in_voice=(_idx == len(_keys) - 1),
             )
 
-        for spec in specs:
+        states.append(
+            _StaffTtaState(
+                voice=voice,
+                key=key,
+                s_flat_idx=s_flat_idx,
+                staff=staff,
+                base_score=base_score,
+                best_score=base_score,
+                best_syms=updated[key],
+                best_spec_name=None,
+                best_prepared=prepared_base.get(key) if prepared_base is not None else None,
+                score_fn=_score_candidate,
+            )
+        )
+
+    # Run each TTA view across all still-anomalous staffs (batched in parallel when
+    # `recognize_batch_fn` is provided), preserving spec priority and clean short-circuiting.
+    for spec in specs:
+        pending = [st for st in states if not st.best_score.is_clean()]
+        if not pending:
+            break
+        prepared_entries: list[
+            tuple[_StaffTtaState, NDArray, Staff, PointMapping]
+        ] = []
+        for st in pending:
             try:
                 var_img, var_staff, var_to_page = prepare_staff_variant(
-                    debug, s_flat_idx, staff, image, raw_gray, regions, spec
+                    debug, st.s_flat_idx, st.staff, image, raw_gray, regions, spec
                 )
-                cand_syms = recognize_fn(s_flat_idx, staff, var_img, var_staff, var_to_page)
+                prepared_entries.append((st, var_img, var_staff, var_to_page))
             except Exception as exc:
-                eprint(f"TTA variant {spec.name} failed on staff {s_flat_idx}: {exc}")
-                continue
+                eprint(f"TTA variant {spec.name} failed on staff {st.s_flat_idx}: {exc}")
+
+        if not prepared_entries:
+            continue
+
+        cand_results: list[list[EncodedSymbol]]
+        if recognize_batch_fn is not None and len(prepared_entries) > 1:
+            try:
+                cand_results = recognize_batch_fn(
+                    [
+                        (st.s_flat_idx, st.staff, var_img, var_staff, var_to_page)
+                        for st, var_img, var_staff, var_to_page in prepared_entries
+                    ]
+                )
+            except Exception as exc:
+                eprint(f"TTA batch variant {spec.name} failed: {exc}")
+                cand_results = []
+                for st, var_img, var_staff, var_to_page in prepared_entries:
+                    try:
+                        cand_results.append(
+                            recognize_fn(st.s_flat_idx, st.staff, var_img, var_staff, var_to_page)
+                        )
+                    except Exception as inner_exc:
+                        eprint(
+                            f"TTA variant {spec.name} failed on staff {st.s_flat_idx}: {inner_exc}"
+                        )
+                        cand_results.append([])
+        else:
+            cand_results = []
+            for st, var_img, var_staff, var_to_page in prepared_entries:
+                try:
+                    cand_results.append(
+                        recognize_fn(st.s_flat_idx, st.staff, var_img, var_staff, var_to_page)
+                    )
+                except Exception as exc:
+                    eprint(f"TTA variant {spec.name} failed on staff {st.s_flat_idx}: {exc}")
+                    cand_results.append([])
+
+        for (st, var_img, var_staff, var_to_page), cand_syms in zip(
+            prepared_entries, cand_results, strict=True
+        ):
             if not cand_syms:
                 continue
+            cand_score = st.score_fn(cand_syms)
+            if should_accept_candidate(st.best_score, cand_score):
+                st.best_score = cand_score
+                st.best_syms = cand_syms
+                st.best_spec_name = spec.name
+                st.best_prepared = (var_img, var_staff, var_to_page)
+                updated[st.key] = cand_syms
 
-            cand_score = _score_candidate(cand_syms)
-            if should_accept_candidate(best_score, cand_score):
-                best_score = cand_score
-                best_syms = cand_syms
-                best_spec_name = spec.name
-                best_prepared = (var_img, var_staff, var_to_page)
-                if best_score.is_clean():
-                    break
-
+    for st in states:
         if (
-            not best_score.is_clean()
+            not st.best_score.is_clean()
             and kv_trace_fn is not None
             and postprocess_fn is not None
-            and best_prepared is not None
+            and st.best_prepared is not None
         ):
             try:
                 kv_syms, kv_score, kv_desc = refine_staff_with_kv_branching(
-                    best_prepared[0],
-                    best_prepared[1],
-                    best_prepared[2],
-                    best_score,
+                    st.best_prepared[0],
+                    st.best_prepared[1],
+                    st.best_prepared[2],
+                    st.best_score,
                     kv_trace_fn,
                     postprocess_fn,
-                    _score_candidate,
+                    st.score_fn,
                 )
             except Exception as exc:
-                eprint(f"KV branching failed on staff {s_flat_idx}: {exc}")
-                kv_syms, kv_score, kv_desc = None, best_score, None
+                eprint(f"KV branching failed on staff {st.s_flat_idx}: {exc}")
+                kv_syms, kv_score, kv_desc = None, st.best_score, None
             if kv_syms is not None and kv_desc is not None:
-                best_syms = kv_syms
-                best_score = kv_score
-                best_spec_name = (
-                    f"{best_spec_name}+kv({kv_desc})"
-                    if best_spec_name is not None
+                st.best_syms = kv_syms
+                st.best_score = kv_score
+                st.best_spec_name = (
+                    f"{st.best_spec_name}+kv({kv_desc})"
+                    if st.best_spec_name is not None
                     else f"kv({kv_desc})"
                 )
 
-        if best_spec_name is not None:
+        if st.best_spec_name is not None:
             eprint(
-                f"TTA accepted {best_spec_name} on staff {s_flat_idx}: "
-                f"bad {base_score.bad_total}->{best_score.bad_total}, "
-                f"nonBin {base_score.non_binary}->{best_score.non_binary}, "
-                f"mismatch {base_score.hand_mismatch}->{best_score.hand_mismatch}"
+                f"TTA accepted {st.best_spec_name} on staff {st.s_flat_idx}: "
+                f"bad {st.base_score.bad_total}->{st.best_score.bad_total}, "
+                f"nonBin {st.base_score.non_binary}->{st.best_score.non_binary}, "
+                f"mismatch {st.base_score.hand_mismatch}->{st.best_score.hand_mismatch}"
             )
-            updated[key] = best_syms
+            updated[st.key] = st.best_syms
 
     return updated
