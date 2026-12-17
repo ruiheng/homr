@@ -1,7 +1,7 @@
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 import cv2
 import cv2.typing as cvt
@@ -37,18 +37,20 @@ def do_polygons_overlap(poly1: cvt.MatLike, poly2: cvt.MatLike) -> bool:
     # crossings, not by either polygon containing the other's vertices. Use a proper convex
     # polygon intersection (both boxPoints-derived polygons here are convex) as the primary
     # check instead of reimplementing edge-intersection tests by hand.
-    area, _ = cv2.intersectConvexConvex(poly1.astype(np.float32), poly2.astype(np.float32))
+    p1 = poly1 if poly1.dtype == np.float32 else poly1.astype(np.float32)
+    p2 = poly2 if poly2.dtype == np.float32 else poly2.astype(np.float32)
+    area, _ = cv2.intersectConvexConvex(p1, p2)
     if area > 0:
         return True
 
     # Two polygons that merely touch (share an edge or corner, zero-width contact) are
     # still considered "overlapping" by callers - intersectConvexConvex reports zero area
     # for that degenerate case, so fall back to the boundary-inclusive vertex check for it.
-    for point in poly1:
-        if cv2.pointPolygonTest(poly2, (float(point[0]), float(point[1])), False) >= 0:
+    for point in p1:
+        if cv2.pointPolygonTest(p2, (float(point[0]), float(point[1])), False) >= 0:
             return True
-    for point in poly2:
-        if cv2.pointPolygonTest(poly1, (float(point[0]), float(point[1])), False) >= 0:
+    for point in p2:
+        if cv2.pointPolygonTest(p1, (float(point[0]), float(point[1])), False) >= 0:
             return True
 
     return False
@@ -63,6 +65,16 @@ class DebugDrawable(ABC):
 class AnyPolygon(DebugDrawable):
     def __init__(self, polygon: Any):
         self.polygon = polygon
+        self._poly_f32: NDArray | None = None
+        self._aabb: tuple[float, float, float, float] | None = None
+        if isinstance(polygon, np.ndarray) and polygon.ndim == 2 and polygon.shape[0] > 0:
+            self._poly_f32 = polygon.astype(np.float32)
+            self._aabb = (
+                float(self._poly_f32[:, 0].min()),
+                float(self._poly_f32[:, 1].min()),
+                float(self._poly_f32[:, 0].max()),
+                float(self._poly_f32[:, 1].max()),
+            )
 
 
 class BoundingBox(AnyPolygon):
@@ -148,7 +160,9 @@ class AngledBoundingBox(AnyPolygon):
     def is_overlapping(self, other: AnyPolygon) -> bool:
         if not self._can_shapes_possibly_touch(other):
             return False
-        return do_polygons_overlap(self.polygon, other.polygon)
+        p1 = self._poly_f32 if self._poly_f32 is not None else self.polygon
+        p2 = other._poly_f32 if other._poly_f32 is not None else other.polygon
+        return do_polygons_overlap(p1, p2)
 
     def is_overlapping_with_any(self, others: Sequence["AngledBoundingBox"]) -> bool:
         for other in others:
@@ -162,8 +176,12 @@ class AngledBoundingBox(AnyPolygon):
         the two shapes do not touch.
         If this returns True, the two shapes might touch and further checks are necessary.
         """
+        if self._aabb is not None and other._aabb is not None:
+            ax1, ay1, ax2, ay2 = self._aabb
+            bx1, by1, bx2, by2 = other._aabb
+            return not (ax2 < bx1 or bx2 < ax1 or ay2 < by1 or by2 < ay1)
 
-        # Get the centers and major axes of the rectangles
+        # Fallback when polygon AABB is unavailable.
         center1, axes1, _ = self.box
         center2: Sequence[float]
         axes2: Sequence[float]
@@ -180,13 +198,8 @@ class AngledBoundingBox(AnyPolygon):
         major_axis1 = max(axes1)
         major_axis2 = max(axes2)
 
-        # Calculate the distance between the centers
         distance = ((center1[0] - center2[0]) ** 2 + (center1[1] - center2[1]) ** 2) ** 0.5
-
-        # If the distance is greater than the sum of the major axes, the rectangles do not overlap
-        if distance > major_axis1 + major_axis2:
-            return False
-        return True
+        return distance <= major_axis1 + major_axis2
 
     def __eq__(self, __value: object) -> bool:
         if isinstance(__value, AngledBoundingBox):
@@ -211,6 +224,8 @@ class AngledBoundingBox(AnyPolygon):
 class RotatedBoundingBox(AngledBoundingBox):
     def __init__(self, box: cvt.RotatedRect, contours: cvt.MatLike, debug_id: int = 0):
         super().__init__(box, contours, cv2.boxPoints(box).astype(np.int64), debug_id)
+        self._tan_angle: float = math.tan(self.box[2] * math.pi / 180.0)
+        self._half_w: float = self.size[0] // 2
 
     def draw_onto_image(self, img: NDArray, color: tuple[int, int, int] = (0, 0, 255)) -> None:
         box = cv2.boxPoints(self.box).astype(np.int64)
@@ -283,28 +298,23 @@ class RotatedBoundingBox(AngledBoundingBox):
 
     def is_overlapping_extrapolated(self, other: "RotatedBoundingBox", unit_size: float) -> bool:
         # Pick left and right by x-coordinate of the first box corner
-        if self.box[0][0] > other.box[0][0]:
+        if self.center[0] > other.center[0]:
             left, right = other, self
         else:
             left, right = self, other
 
-        center_x = (left.center[0] + right.center[0]) * 0.5
+        lx, ly = left.center
+        rx, ry = right.center
+        center_x = (lx + rx) * 0.5
 
         tolerance = constants.tolerance_for_staff_line_detection(unit_size)
         max_gap = constants.max_line_gap_size(unit_size)
 
-        if (
-            center_x - left.center[0] - (left.size[0] // 2) > max_gap
-            or right.center[0] - center_x - (right.size[0] // 2) > max_gap
-        ):
+        if center_x - lx - left._half_w > max_gap or rx - center_x - right._half_w > max_gap:
             return False
 
-        # Compute extrapolated y-values, same as get_center_extrapolated but inlined
-        left_angle = math.tan(left.box[2] * math.pi / 180.0)
-        right_angle = math.tan(right.box[2] * math.pi / 180.0)
-
-        left_y = (center_x - left.box[0][0]) * left_angle + left.box[0][1]
-        right_y = (center_x - right.box[0][0]) * right_angle + right.box[0][1]
+        left_y = (center_x - lx) * left._tan_angle + ly
+        right_y = (center_x - rx) * right._tan_angle + ry
 
         return abs(left_y - right_y) <= tolerance
 
@@ -484,21 +494,69 @@ class UnionFind:
                 self.rank[rootX] += 1
 
 
+_BoxT = TypeVar("_BoxT", bound=AngledBoundingBox)
+
+
+def filter_non_overlapping(boxes: Sequence[_BoxT], obstacles: Sequence[AnyPolygon]) -> list[_BoxT]:
+    """Return boxes that do not overlap any obstacle, using vectorized AABB pruning."""
+    if not boxes:
+        return []
+    if not obstacles:
+        return list(boxes)
+    if not all(o._aabb is not None for o in obstacles):
+        return [b for b in boxes if not any(b.is_overlapping(o) for o in obstacles)]
+
+    aabbs = np.array([o._aabb for o in obstacles], dtype=np.float64)
+    ox1 = aabbs[:, 0]
+    oy1 = aabbs[:, 1]
+    ox2 = aabbs[:, 2]
+    oy2 = aabbs[:, 3]
+    result: list[_BoxT] = []
+    for box in boxes:
+        if box._aabb is None:
+            if not any(box.is_overlapping(o) for o in obstacles):
+                result.append(box)
+            continue
+        ax1, ay1, ax2, ay2 = box._aabb
+        cands = np.flatnonzero((ax2 >= ox1) & (ox2 >= ax1) & (ay2 >= oy1) & (oy2 >= ay1))
+        if not any(box.is_overlapping(obstacles[int(idx)]) for idx in cands):
+            result.append(box)
+    return result
+
+
 class TouchFilter:
     """
-    Vectorized _can_shapes_possibly_touch: the indices of the boxes which might touch
-    a box. The exact overlap check must follow.
+    Vectorized AABB touch filter: returns indices of boxes whose axis-aligned bounding
+    boxes overlap `box`. Exact polygon overlap checks must follow.
     """
 
     def __init__(self, boxes: Sequence[AngledBoundingBox]):
-        self.centers = np.array([box.box[0] for box in boxes], dtype=np.float64).reshape(-1, 2)
-        self.major_axes = np.array([max(box.box[1]) for box in boxes], dtype=np.float64)
+        self._has_aabb = all(box._aabb is not None for box in boxes)
+        if self._has_aabb and len(boxes) > 0:
+            aabbs = np.array([box._aabb for box in boxes], dtype=np.float64)
+            self.x1 = aabbs[:, 0]
+            self.y1 = aabbs[:, 1]
+            self.x2 = aabbs[:, 2]
+            self.y2 = aabbs[:, 3]
+        else:
+            self.centers = np.array([box.box[0] for box in boxes], dtype=np.float64).reshape(-1, 2)
+            self.major_axes = np.array([max(box.box[1]) for box in boxes], dtype=np.float64)
 
     def candidates(self, box: AngledBoundingBox, start: int = 0) -> NDArray:
-        distances = np.hypot(*(self.centers[start:] - box.box[0]).T)
-        # +1 as margin for rounding, the exact check follows
-        limit = self.major_axes[start:] + max(box.box[1]) + 1
-        return np.flatnonzero(distances <= limit) + start
+        if self._has_aabb and box._aabb is not None and start < len(self.x1):
+            ax1, ay1, ax2, ay2 = box._aabb
+            mask = (
+                (ax2 >= self.x1[start:])
+                & (self.x2[start:] >= ax1)
+                & (ay2 >= self.y1[start:])
+                & (self.y2[start:] >= ay1)
+            )
+            return np.flatnonzero(mask) + start
+        if not self._has_aabb:
+            distances = np.hypot(*(self.centers[start:] - box.box[0]).T)
+            limit = self.major_axes[start:] + max(box.box[1]) + 1
+            return np.flatnonzero(distances <= limit) + start
+        return np.empty(0, dtype=np.intp)
 
 
 def merge_overlaying_bounding_boxes(

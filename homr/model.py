@@ -1,4 +1,5 @@
 from abc import abstractmethod
+from bisect import bisect_left
 from collections.abc import Callable
 from enum import Enum
 
@@ -276,6 +277,10 @@ class Staff(DebugDrawable):
         self.symbols: list[SymbolOnStaff] = []
         self.is_grandstaff = False
         self._y_tolerance = constants.max_number_of_ledger_lines * self.average_unit_size
+        self._grid_xs: list[float] = [p.x for p in grid]
+        self._grid_sorted: bool = all(
+            self._grid_xs[i] <= self._grid_xs[i + 1] for i in range(len(self._grid_xs) - 1)
+        )
 
     def is_on_staff_zone(self, item: AngledBoundingBox) -> bool:
         point = self.get_at(item.center[0])
@@ -340,7 +345,20 @@ class Staff(DebugDrawable):
         self.symbols.append(symbol)
 
     def get_at(self, x: float) -> StaffPoint | None:
-        closest_point = min(self.grid, key=lambda p: abs(p.x - x))
+        if not self.grid:
+            return None
+        if self._grid_sorted:
+            idx = bisect_left(self._grid_xs, x)
+            if idx == 0:
+                closest_point = self.grid[0]
+            elif idx >= len(self.grid):
+                closest_point = self.grid[-1]
+            else:
+                left = self.grid[idx - 1]
+                right = self.grid[idx]
+                closest_point = left if abs(left.x - x) <= abs(right.x - x) else right
+        else:
+            closest_point = min(self.grid, key=lambda p: abs(p.x - x))
         if abs(closest_point.x - x) > constants.staff_position_tolerance:
             return None
         return closest_point
@@ -383,8 +401,39 @@ class Staff(DebugDrawable):
         return Staff(self.grid)
 
     def transform_coordinates(
-        self, transformation: Callable[[tuple[float, float]], tuple[float, float]]
+        self,
+        transformation: Callable[[tuple[float, float]], tuple[float, float]],
+        *,
+        batch_transformation: Callable[[NDArray], NDArray] | None = None,
     ) -> "Staff":
+        if batch_transformation is not None:
+            grid_lengths = [len(p.y) for p in self.grid]
+            coords: list[tuple[float, float]] = [(p.x, y_val) for p in self.grid for y_val in p.y]
+            grid_total = len(coords)
+            coords.extend(s.center for s in self.symbols)
+            transformed = (
+                batch_transformation(np.asarray(coords, dtype=np.float64))
+                if coords
+                else np.empty((0, 2), dtype=np.float64)
+            )
+            new_grid: list[StaffPoint] = []
+            offset = 0
+            for point, length in zip(self.grid, grid_lengths, strict=True):
+                seg = transformed[offset : offset + length]
+                offset += length
+                avg_x = float(np.mean(seg[:, 0])) if length > 0 else float(point.x)
+                new_grid.append(StaffPoint(avg_x, seg[:, 1].tolist(), point.angle))
+            copy = Staff(new_grid)
+            new_symbols: list[SymbolOnStaff] = []
+            for idx, symbol in enumerate(self.symbols):
+                sym_copy = symbol.copy()
+                pt = transformed[grid_total + idx]
+                sym_copy.center = (float(pt[0]), float(pt[1]))
+                new_symbols.append(sym_copy)
+            copy.symbols = new_symbols
+            copy.is_grandstaff = self.is_grandstaff
+            return copy
+
         copy = Staff([point.transform_coordinates(transformation) for point in self.grid])
         copy.symbols = [symbol.transform_coordinates(transformation) for symbol in self.symbols]
         copy.is_grandstaff = self.is_grandstaff

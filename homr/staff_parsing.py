@@ -1,6 +1,8 @@
 import itertools
 import math
+import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -196,7 +198,13 @@ def prepare_staff_image(
         x, y = dewarp.dewarp_point(point)
         return (x - top_left[0]) * scale_x, (y - top_left[1]) * scale_y + canvas_y_offset
 
-    staff = staff.transform_coordinates(to_staff_image)
+    def to_staff_image_batch(points: NDArray) -> NDArray:
+        warped = dewarp.dewarp_points(points)
+        warped[:, 0] = (warped[:, 0] - top_left[0]) * scale_x
+        warped[:, 1] = (warped[:, 1] - top_left[1]) * scale_y + canvas_y_offset
+        return warped
+
+    staff = staff.transform_coordinates(to_staff_image, batch_transformation=to_staff_image_batch)
     debug.write_image_with_fixed_suffix(f"_staff-{index}_input.jpg", staff_image)
     if debug.debug:
         transformed_staff = staff
@@ -264,6 +272,56 @@ def _postprocess_staff_symbols(
     return result
 
 
+def _write_staff_output_debug(
+    debug: Debug, index: int, staff_image: NDArray, result: list[EncodedSymbol]
+) -> None:
+    if not debug.debug:
+        return
+    result_image = staff_image.copy()
+    for i, symbol in enumerate(result):
+        center = _get_symbol_center(symbol)
+        if center is None:
+            continue
+        center_int = (int(center[0]), int(center[1]))
+        cv2.circle(result_image, center_int, 5, color=(0, 0, 255), thickness=2)
+        cv2.putText(
+            result_image,
+            str(i) + ": " + symbol.rhythm,
+            (center_int[0], center_int[1] - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (0, 0, 255),
+            1,
+        )
+    debug.write_image_with_fixed_suffix(f"_staff-{index}_output.jpg", result_image)
+
+
+def _staff_worker_count(config: Config, task_count: int) -> int:
+    """Choose safe CPU concurrency for independent staff TrOMR passes on a shared ORT session."""
+    if task_count <= 1 or config.use_gpu_inference or config.use_coreml_encoder:
+        return 1
+    raw_override = os.environ.get("HOMR_STAFF_WORKERS", "").strip()
+    if raw_override:
+        try:
+            return max(1, min(task_count, int(raw_override)))
+        except ValueError:
+            pass
+    budget = 0
+    for key in ("KD_ORT_THREADS", "ORT_INTRA_OP_NUM_THREADS", "OMP_NUM_THREADS"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            try:
+                parsed = int(val)
+                if parsed > 0:
+                    budget = parsed
+                    break
+            except ValueError:
+                pass
+    if budget <= 0:
+        budget = os.cpu_count() or 1
+    return max(1, min(task_count, 4, budget))
+
+
 def _recognize_prepared_staff(
     debug: Debug,
     index: int,
@@ -274,32 +332,63 @@ def _recognize_prepared_staff(
     page_to_input_image: PointMapping = identity,
     *,
     write_debug: bool = True,
+    encoded_contexts: dict[int, NDArray] | None = None,
 ) -> list[EncodedSymbol]:
     eprint("Running TrOmr inference on staff image", index)
-    result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
+    if encoded_contexts is not None:
+        raw_syms, ctx = get_inference(config).predict_with_context(staff_image)
+        encoded_contexts[id(staff_image)] = ctx
+        result = filter_grandstaff_symbols(raw_syms, transformed_staff)
+    else:
+        result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
     result = _postprocess_staff_symbols(
         result, staff_image, transformed_staff, staff_to_page, page_to_input_image
     )
-    if write_debug and debug.debug:
-        result_image = staff_image.copy()
-        for i, symbol in enumerate(result):
-            center = _get_symbol_center(symbol)
-            if center is None:
-                continue
-            center_int = (int(center[0]), int(center[1]))
-            cv2.circle(result_image, center_int, 5, color=(0, 0, 255), thickness=2)
-            cv2.putText(
-                result_image,
-                str(i) + ": " + symbol.rhythm,
-                (center_int[0], center_int[1] - 10),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.3,
-                (0, 0, 255),
-                1,
-            )
-
-        debug.write_image_with_fixed_suffix(f"_staff-{index}_output.jpg", result_image)
+    if write_debug:
+        _write_staff_output_debug(debug, index, staff_image, result)
     return result
+
+
+def _recognize_prepared_batch(
+    debug: Debug,
+    tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]],
+    config: Config,
+    page_to_input_image: PointMapping,
+    encoded_contexts: dict[int, NDArray],
+) -> list[tuple[tuple[int, int], int, list[EncodedSymbol], NDArray, Staff, PointMapping]]:
+    """Run TrOMR inference across prepared staffs (parallel on CPU), then postprocess in order."""
+    if not tasks:
+        return []
+    workers = _staff_worker_count(config, len(tasks))
+    model = get_inference(config)
+
+    if workers > 1:
+        for _, flat_idx, _, _, _ in tasks:
+            eprint("Running TrOmr inference on staff image", flat_idx)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            raw_outputs = list(
+                executor.map(lambda item: model.predict_with_context(item[2]), tasks)
+            )
+    else:
+        raw_outputs = []
+        for _, flat_idx, staff_image, _, _ in tasks:
+            eprint("Running TrOmr inference on staff image", flat_idx)
+            raw_outputs.append(model.predict_with_context(staff_image))
+
+    completed: list[
+        tuple[tuple[int, int], int, list[EncodedSymbol], NDArray, Staff, PointMapping]
+    ] = []
+    for (key, flat_idx, staff_image, transformed_staff, staff_to_page), (raw_syms, ctx) in zip(
+        tasks, raw_outputs, strict=True
+    ):
+        encoded_contexts[id(staff_image)] = ctx
+        filtered = filter_grandstaff_symbols(raw_syms, transformed_staff)
+        processed = _postprocess_staff_symbols(
+            filtered, staff_image, transformed_staff, staff_to_page, page_to_input_image
+        )
+        _write_staff_output_debug(debug, flat_idx, staff_image, processed)
+        completed.append((key, flat_idx, processed, staff_image, transformed_staff, staff_to_page))
+    return completed
 
 
 def parse_staff_image(
@@ -485,7 +574,9 @@ def parse_staffs(
     i = 0
     raw_results: dict[tuple[int, int], list[EncodedSymbol]] = {}
     prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
+    encoded_contexts: dict[int, NDArray] = {}
     regions = StaffRegions(staffs)
+    initial_tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]] = []
     for staff_index, row in enumerate(staffs):
         for pos, staff in enumerate(row.staffs):
             if selected_staff >= 0 and staff_index != selected_staff:
@@ -495,21 +586,26 @@ def parse_staffs(
             staff_image, transformed_staff, staff_to_page = prepare_staff_image(
                 debug, i, staff, image, regions=regions
             )
-            result_staff = _recognize_prepared_staff(
-                debug,
-                i,
-                staff_image,
-                transformed_staff,
-                staff_to_page,
-                config,
-                page_to_input_image,
+            initial_tasks.append(
+                ((staff_index, pos), i, staff_image, transformed_staff, staff_to_page)
             )
             i += 1
-            if len(result_staff) == 0:
-                eprint("Skipping empty staff", i - 1)
-                continue
-            raw_results[staff_index, pos] = result_staff
-            prepared_base[staff_index, pos] = (staff_image, transformed_staff, staff_to_page)
+
+    for (
+        key,
+        flat_idx,
+        result_staff,
+        staff_image,
+        transformed_staff,
+        staff_to_page,
+    ) in _recognize_prepared_batch(
+        debug, initial_tasks, config, page_to_input_image, encoded_contexts
+    ):
+        if len(result_staff) == 0:
+            eprint("Skipping empty staff", flat_idx)
+            continue
+        raw_results[key] = result_staff
+        prepared_base[key] = (staff_image, transformed_staff, staff_to_page)
 
     if selected_staff < 0 and raw_results:
         merges = find_missed_grandstaff_merges(staffs, raw_results)
@@ -556,24 +652,29 @@ def parse_staffs(
                     new_prep[new_key] = prepared_base[old_key]
             staffs = new_staffs
             regions = StaffRegions(staffs)
+            reparse_tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]] = []
             for new_si in reparse_targets:
                 merged_staff = staffs[new_si].staffs[0]
                 staff_image, transformed_staff, staff_to_page = prepare_staff_image(
                     debug, i, merged_staff, image, regions=regions
                 )
-                result_staff = _recognize_prepared_staff(
-                    debug,
-                    i,
-                    staff_image,
-                    transformed_staff,
-                    staff_to_page,
-                    config,
-                    page_to_input_image,
+                reparse_tasks.append(
+                    ((new_si, 0), i, staff_image, transformed_staff, staff_to_page)
                 )
                 i += 1
+            for (
+                key,
+                _,
+                result_staff,
+                staff_image,
+                transformed_staff,
+                staff_to_page,
+            ) in _recognize_prepared_batch(
+                debug, reparse_tasks, config, page_to_input_image, encoded_contexts
+            ):
                 if len(result_staff) > 0:
-                    new_raw[new_si, 0] = result_staff
-                    new_prep[new_si, 0] = (staff_image, transformed_staff, staff_to_page)
+                    new_raw[key] = result_staff
+                    new_prep[key] = (staff_image, transformed_staff, staff_to_page)
             raw_results = new_raw
             prepared_base = new_prep
 
@@ -600,7 +701,9 @@ def parse_staffs(
 
         def _kv_trace(staff_img: NDArray) -> KvTraceSession:
             model = get_inference(config)
-            context = model.encode_context(staff_img)
+            context = encoded_contexts.get(id(staff_img))
+            if context is None:
+                context = model.encode_context(staff_img)
             bar_starts: dict[int, DecoderSnapshot] = {}
             syms, trace, snaps = model.decoder.generate_with_trace(
                 context,
@@ -648,6 +751,7 @@ def parse_staffs(
                 config,
                 page_to_input_image,
                 write_debug=False,
+                encoded_contexts=encoded_contexts,
             ),
             inherited_times=inherited_times,
             prepared_base=prepared_base,

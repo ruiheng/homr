@@ -14,6 +14,17 @@ class DelaunayTriangulation:
     def __init__(self, points: NDArray) -> None:
         self.points = np.array(points, dtype=np.float32)
         self.simplices: NDArray | None = None
+        self._min_x: NDArray | None = None
+        self._max_x: NDArray | None = None
+        self._min_y: NDArray | None = None
+        self._max_y: NDArray | None = None
+        self._valid: NDArray | None = None
+        self._x2: NDArray | None = None
+        self._y2: NDArray | None = None
+        self._a_dx: NDArray | None = None
+        self._a_dy: NDArray | None = None
+        self._b_dx: NDArray | None = None
+        self._b_dy: NDArray | None = None
         self._triangulate()
 
     def _triangulate(self) -> None:
@@ -50,6 +61,29 @@ class DelaunayTriangulation:
                 triangles.append([idx1, idx2, idx3])
 
         self.simplices = np.array(triangles, dtype=np.int32)
+        self._build_lookup_tables()
+
+    def _build_lookup_tables(self) -> None:
+        if self.simplices is None or len(self.simplices) == 0:
+            return
+        tris = self.points[self.simplices].astype(np.float64)
+        x0, y0 = tris[:, 0, 0], tris[:, 0, 1]
+        x1, y1 = tris[:, 1, 0], tris[:, 1, 1]
+        x2, y2 = tris[:, 2, 0], tris[:, 2, 1]
+        eps = 1e-6
+        self._min_x = np.min(tris[:, :, 0], axis=1) - eps
+        self._max_x = np.max(tris[:, :, 0], axis=1) + eps
+        self._min_y = np.min(tris[:, :, 1], axis=1) - eps
+        self._max_y = np.max(tris[:, :, 1], axis=1) + eps
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        self._valid = np.abs(denom) >= 1e-10
+        safe_denom = np.where(self._valid, denom, 1.0)
+        self._x2 = x2
+        self._y2 = y2
+        self._a_dx = (y1 - y2) / safe_denom
+        self._a_dy = (x2 - x1) / safe_denom
+        self._b_dx = (y2 - y0) / safe_denom
+        self._b_dy = (x0 - x2) / safe_denom
 
     def _find_point_index(
         self, point: NDArray, points: NDArray, tolerance: float = 1e-3
@@ -61,39 +95,88 @@ class DelaunayTriangulation:
             return int(min_idx)
         return None
 
+    def find_simplex_point(self, x: float, y: float) -> int:
+        """Fast single-point triangle lookup using AABB prefilter + precomputed barycentrics."""
+        if (
+            self.simplices is None
+            or self._valid is None
+            or self._min_x is None
+            or self._max_x is None
+            or self._min_y is None
+            or self._max_y is None
+            or self._x2 is None
+            or self._y2 is None
+            or self._a_dx is None
+            or self._a_dy is None
+            or self._b_dx is None
+            or self._b_dy is None
+        ):
+            return -1
+        cands = np.flatnonzero(
+            self._valid
+            & (x >= self._min_x)
+            & (x <= self._max_x)
+            & (y >= self._min_y)
+            & (y <= self._max_y)
+        )
+        if len(cands) == 0:
+            return -1
+        dx = x - self._x2[cands]
+        dy = y - self._y2[cands]
+        a = dx * self._a_dx[cands] + dy * self._a_dy[cands]
+        b = dx * self._b_dx[cands] + dy * self._b_dy[cands]
+        hit = (a >= -1e-10) & (b >= -1e-10) & ((1.0 - a - b) >= -1e-10)
+        if not np.any(hit):
+            return -1
+        return int(cands[int(np.argmax(hit))])
+
     def find_simplex(self, points: NDArray) -> NDArray:
-        """Find which triangle contains each point"""
-        if self.simplices is None:
-            return np.full(len(points), -1, dtype=np.int32)
+        """Find which triangle contains each point (vectorized, exact first-hit order)."""
+        pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
+        n = len(pts)
+        result = np.full(n, -1, dtype=np.int32)
+        if (
+            n == 0
+            or self.simplices is None
+            or self._valid is None
+            or self._min_x is None
+            or self._max_x is None
+            or self._min_y is None
+            or self._max_y is None
+            or self._x2 is None
+            or self._y2 is None
+            or self._a_dx is None
+            or self._a_dy is None
+            or self._b_dx is None
+            or self._b_dy is None
+        ):
+            return result
+        if n == 1:
+            result[0] = self.find_simplex_point(float(pts[0, 0]), float(pts[0, 1]))
+            return result
 
-        points = np.atleast_2d(points)
-        result = np.full(len(points), -1, dtype=np.int32)
-
-        for i, point in enumerate(points):
-            for j, simplex in enumerate(self.simplices):
-                triangle = self.points[simplex]
-                if self._point_in_triangle(point, triangle):
-                    result[i] = j
-                    break
+        chunk_size = 2048
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            px = pts[start:end, 0:1]
+            py = pts[start:end, 1:2]
+            in_box = (
+                self._valid
+                & (px >= self._min_x)
+                & (px <= self._max_x)
+                & (py >= self._min_y)
+                & (py <= self._max_y)
+            )
+            dx = px - self._x2
+            dy = py - self._y2
+            a = dx * self._a_dx + dy * self._a_dy
+            b = dx * self._b_dx + dy * self._b_dy
+            inside = in_box & (a >= -1e-10) & (b >= -1e-10) & ((1.0 - a - b) >= -1e-10)
+            has_hit = inside.any(axis=1)
+            first_hit = np.argmax(inside, axis=1)
+            result[start:end] = np.where(has_hit, first_hit, -1)
 
         return result
-
-    def _point_in_triangle(self, point: NDArray, triangle: NDArray) -> bool:
-        """Check if point is inside triangle using barycentric coordinates"""
-        x, y = point
-        x0, y0 = triangle[0]
-        x1, y1 = triangle[1]
-        x2, y2 = triangle[2]
-
-        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
-        if abs(denom) < 1e-10:
-            return False
-
-        a = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / denom
-        b = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / denom
-        c = 1 - a - b
-
-        return a >= -1e-10 and b >= -1e-10 and c >= -1e-10
 
 
 def _is_point_in_triangle(point: tuple[float, float], triangle: NDArray) -> bool:
@@ -116,6 +199,13 @@ class PiecewiseAffineTransform:
         self.dst_points: NDArray | None = None
         self.triangulation: DelaunayTriangulation | None = None
         self.affine_matrices: list[NDArray | None] = []
+        self._affine_stack: NDArray | None = None
+        self._affine_valid: NDArray | None = None
+        self._inv_affine_matrices: list[NDArray | None] = []
+        self._dst_min_x: NDArray | None = None
+        self._dst_max_x: NDArray | None = None
+        self._dst_min_y: NDArray | None = None
+        self._dst_max_y: NDArray | None = None
 
     def estimate(self, src: NDArray, dst: NDArray) -> None:
         """Estimate the piecewise affine transformation from source to destination points"""
@@ -126,28 +216,47 @@ class PiecewiseAffineTransform:
 
         # Compute affine transform for each triangle
         self.affine_matrices = []
-        if self.triangulation.simplices is not None:
-            for simplex in self.triangulation.simplices:
+        self._inv_affine_matrices = []
+        self._affine_stack = None
+        self._affine_valid = None
+        self._dst_min_x = self._dst_max_x = self._dst_min_y = self._dst_max_y = None
+        if self.triangulation.simplices is not None and len(self.triangulation.simplices) > 0:
+            num_tris = len(self.triangulation.simplices)
+            stack = np.zeros((num_tris, 2, 3), dtype=np.float64)
+            valid = np.zeros(num_tris, dtype=bool)
+            for idx, simplex in enumerate(self.triangulation.simplices):
                 src_tri = self.src_points[simplex]
                 dst_tri = self.dst_points[simplex]
 
                 if self._is_degenerate_triangle(src_tri) or self._is_degenerate_triangle(dst_tri):
                     self.affine_matrices.append(None)
+                    self._inv_affine_matrices.append(None)
                     continue
 
                 try:
                     mat = cv2.getAffineTransform(src_tri, dst_tri)
                     self.affine_matrices.append(mat)
+                    self._inv_affine_matrices.append(cv2.invertAffineTransform(mat))
+                    stack[idx] = mat
+                    valid[idx] = True
                 except cv2.error:
                     self.affine_matrices.append(None)
+                    self._inv_affine_matrices.append(None)
+
+            self._affine_stack = stack
+            self._affine_valid = valid
+            dst_tris = self.dst_points[self.triangulation.simplices].astype(np.float64)
+            self._dst_min_x = np.min(dst_tris[:, :, 0], axis=1)
+            self._dst_max_x = np.max(dst_tris[:, :, 0], axis=1)
+            self._dst_min_y = np.min(dst_tris[:, :, 1], axis=1)
+            self._dst_max_y = np.max(dst_tris[:, :, 1], axis=1)
 
     def transform_point(self, point: tuple[float, float]) -> tuple[float, float]:
         """Transform a single point using the piecewise affine transformation"""
         if self.triangulation is None:
             return point
 
-        point_array = np.array([[point[0], point[1]]], dtype=np.float32)
-        simplex_idx = self.triangulation.find_simplex(point_array)[0]
+        simplex_idx = self.triangulation.find_simplex_point(float(point[0]), float(point[1]))
 
         if simplex_idx == -1 or simplex_idx >= len(self.affine_matrices):
             return point
@@ -156,10 +265,36 @@ class PiecewiseAffineTransform:
         if mat is None:
             return point
 
-        point_homogeneous = np.array([point[0], point[1], 1.0], dtype=np.float32)
-        transformed = mat @ point_homogeneous
+        x, y = float(point[0]), float(point[1])
+        return (
+            float(mat[0, 0] * x + mat[0, 1] * y + mat[0, 2]),
+            float(mat[1, 0] * x + mat[1, 1] * y + mat[1, 2]),
+        )
 
-        return (float(transformed[0]), float(transformed[1]))
+    def transform_points(self, points: NDArray) -> NDArray:
+        """Transform an `(N, 2)` array of points in one vectorized pass."""
+        pts = np.asarray(points, dtype=np.float64)
+        if (
+            len(pts) == 0
+            or self.triangulation is None
+            or self._affine_stack is None
+            or self._affine_valid is None
+        ):
+            return pts.copy()
+
+        out = pts.copy()
+        simplices = self.triangulation.find_simplex(pts)
+        mask = simplices >= 0
+        if not np.any(mask):
+            return out
+        valid_mask = np.zeros(len(pts), dtype=bool)
+        valid_mask[mask] = self._affine_valid[simplices[mask]]
+        if not np.any(valid_mask):
+            return out
+        mats = self._affine_stack[simplices[valid_mask]]
+        vpts = pts[valid_mask]
+        out[valid_mask] = np.einsum("nij,nj->ni", mats[:, :, :2], vpts) + mats[:, :, 2]
+        return out
 
     def inverse_transform_point(self, point: tuple[float, float]) -> tuple[float, float]:
         """
@@ -170,15 +305,33 @@ class PiecewiseAffineTransform:
             self.triangulation is None
             or self.triangulation.simplices is None
             or self.dst_points is None
+            or self._affine_valid is None
+            or self._dst_min_x is None
+            or self._dst_max_x is None
+            or self._dst_min_y is None
+            or self._dst_max_y is None
         ):
             return point
 
-        for simplex, mat in zip(self.triangulation.simplices, self.affine_matrices, strict=True):
-            if mat is None or not _is_point_in_triangle(point, self.dst_points[simplex]):
+        x, y = float(point[0]), float(point[1])
+        cands = np.flatnonzero(
+            self._affine_valid
+            & (x >= self._dst_min_x)
+            & (x <= self._dst_max_x)
+            & (y >= self._dst_min_y)
+            & (y <= self._dst_max_y)
+        )
+        for idx in cands:
+            simplex = self.triangulation.simplices[int(idx)]
+            if not _is_point_in_triangle((x, y), self.dst_points[simplex]):
                 continue
-            inverse = cv2.invertAffineTransform(mat)
-            transformed = inverse @ np.array([point[0], point[1], 1.0], dtype=np.float32)
-            return (float(transformed[0]), float(transformed[1]))
+            inv = self._inv_affine_matrices[int(idx)]
+            if inv is None:
+                continue
+            return (
+                float(inv[0, 0] * x + inv[0, 1] * y + inv[0, 2]),
+                float(inv[1, 0] * x + inv[1, 1] * y + inv[1, 2]),
+            )
 
         return point
 
@@ -300,6 +453,11 @@ class StaffDewarping:
         if self.tform is None:
             return point
         return self.tform.transform_point(point)
+
+    def dewarp_points(self, points: NDArray) -> NDArray:
+        if self.tform is None:
+            return np.asarray(points, dtype=np.float64).copy()
+        return self.tform.transform_points(points)
 
     def undewarp_point(self, point: tuple[float, float]) -> tuple[float, float]:
         if self.tform is None:

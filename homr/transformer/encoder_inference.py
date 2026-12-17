@@ -1,3 +1,5 @@
+import threading
+
 import numpy as np
 import onnxruntime as ort
 
@@ -66,15 +68,23 @@ class Encoder:
             self.encoder = ort.InferenceSession(config.filepaths.encoder_path)
             self.fp16 = False
 
-        self.io_binding = self.encoder.io_binding()
+        self._thread_local = threading.local()
         self.device_id = 0
 
-    def generate(self, x: NDArray) -> NDArray:
-        if self.fp16:
-            self.io_binding.bind_cpu_input("input", x.astype(np.float16))
-        else:
-            self.io_binding.bind_cpu_input("input", x.astype(np.float32))
+    def _get_io_binding(self) -> ort.IOBinding:
+        binding = getattr(self._thread_local, "io_binding", None)
+        if binding is None:
+            binding = self.encoder.io_binding()
+            self._thread_local.io_binding = binding
+        return binding
 
-        self.io_binding.bind_output("output", "cuda" if self.use_gpu else "cpu", self.device_id)
-        self.encoder.run_with_iobinding(self.io_binding)
-        return self.io_binding.get_outputs()[0].numpy()
+    def generate(self, x: NDArray) -> NDArray:
+        io_binding = self._get_io_binding()
+        if self.fp16:
+            io_binding.bind_cpu_input("input", x.astype(np.float16))
+        else:
+            io_binding.bind_cpu_input("input", x.astype(np.float32))
+
+        io_binding.bind_output("output", "cuda" if self.use_gpu else "cpu", self.device_id)
+        self.encoder.run_with_iobinding(io_binding)
+        return io_binding.get_outputs()[0].numpy()

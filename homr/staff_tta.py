@@ -296,7 +296,19 @@ def prepare_staff_variant(
         def to_staff_straight(point: tuple[float, float]) -> tuple[float, float]:
             return (point[0] - x0) * scale_x, (point[1] - y0) * scale_y + y_offset
 
-        return canvas, staff.transform_coordinates(to_staff_straight), to_page
+        def to_staff_straight_batch(points: NDArray) -> NDArray:
+            out = np.asarray(points, dtype=np.float64).copy()
+            out[:, 0] = (out[:, 0] - x0) * scale_x
+            out[:, 1] = (out[:, 1] - y0) * scale_y + y_offset
+            return out
+
+        return (
+            canvas,
+            staff.transform_coordinates(
+                to_staff_straight, batch_transformation=to_staff_straight_batch
+            ),
+            to_page,
+        )
 
     # Curved/skewed page (e.g. camera photo): keep piecewise affine dewarping.
     pad_x = max(10, int(round(10.0 / max(scale_x, 0.1))))
@@ -346,7 +358,20 @@ def prepare_staff_variant(
         dx, dy = dewarp.dewarp_point(to_scaled1(point))
         return (dx - float(tl2[0])) * post_sx, (dy - float(tl2[1])) * post_sy + y_offset
 
-    return canvas, staff.transform_coordinates(to_staff_curved), to_page
+    def to_staff_curved_batch(points: NDArray) -> NDArray:
+        scaled = np.asarray(points, dtype=np.float64).copy()
+        scaled[:, 0] = (scaled[:, 0] - float(tl1[0])) * actual_sx
+        scaled[:, 1] = (scaled[:, 1] - float(tl1[1])) * actual_sy
+        warped = dewarp.dewarp_points(scaled)
+        warped[:, 0] = (warped[:, 0] - float(tl2[0])) * post_sx
+        warped[:, 1] = (warped[:, 1] - float(tl2[1])) * post_sy + y_offset
+        return warped
+
+    return (
+        canvas,
+        staff.transform_coordinates(to_staff_curved, batch_transformation=to_staff_curved_batch),
+        to_page,
+    )
 
 
 def _leading_clefs(symbols: list[EncodedSymbol]) -> tuple[str, ...]:

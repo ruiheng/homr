@@ -34,3 +34,22 @@ class TestPointMapping(unittest.TestCase):
         tform.estimate(src, src + 5)
 
         self.assertEqual(tform.inverse_transform_point((500.0, 500.0)), (500.0, 500.0))
+
+    def test_transform_points_matches_scalar_transform_point(self) -> None:
+        src = np.array(
+            [[0, 0], [100, 0], [200, 0], [0, 100], [100, 100], [200, 100], [0, 200], [200, 200]]
+        )
+        dst = src.copy()
+        dst[4] = [110, 120]
+        tform = PiecewiseAffineTransform()
+        tform.estimate(src, dst)
+
+        pts = np.array(
+            [[50.0, 50.0], [130.0, 90.0], [20.0, 170.0], [100.0, 100.0], [500.0, 500.0]],
+            dtype=np.float64,
+        )
+        batch = tform.transform_points(pts)
+        for i, pt in enumerate(pts):
+            sx, sy = tform.transform_point((float(pt[0]), float(pt[1])))
+            self.assertAlmostEqual(float(batch[i, 0]), sx, places=5)
+            self.assertAlmostEqual(float(batch[i, 1]), sy, places=5)

@@ -10,6 +10,7 @@ from homr.bounding_boxes import (
     RotatedBoundingBox,
     TouchFilter,
     create_rotated_bounding_box,
+    filter_non_overlapping,
 )
 from homr.debug import Debug
 from homr.model import Staff, StaffPoint
@@ -102,12 +103,10 @@ class StaffAnchor(DebugDrawable):
 
     def __init__(self, staff_lines: list[StaffLineSegment], symbol: RotatedBoundingBox):
         self.staff_lines = staff_lines
-        y_positions = sorted(
-            [
-                line.staff_fragments[0].get_center_extrapolated(symbol.center[0])
-                for line in staff_lines
-            ]
-        )
+        y_positions = sorted([
+            line.staff_fragments[0].get_center_extrapolated(symbol.center[0])
+            for line in staff_lines
+        ])
         y_deltas = [abs(y_positions[i] - y_positions[i - 1]) for i in range(1, len(y_positions))]
         self.unit_sizes = y_deltas
         if len(y_deltas) == 0:
@@ -327,24 +326,23 @@ def connect_staff_lines(
     result: list[list[RotatedBoundingBox]] = []
     active_lines_to_check: list[list[RotatedBoundingBox]] = []
     last_cleanup_at_x: float = 0
+    max_gap = constants.max_line_gap_size(unit_size)
+    short_line_limit = constants.is_short_line(unit_size)
     while len(sorted_by_right_to_left) > 0:
         current_staff_line: RotatedBoundingBox = sorted_by_right_to_left.pop()
         x = current_staff_line.bottom_left[0]
 
-        if x - last_cleanup_at_x > constants.max_line_gap_size(unit_size):
+        if x - last_cleanup_at_x > max_gap:
             # Remove line ends which are most unlikely to be relevant anymore
             # If their right edge is too far away from the current left edge
             # then it will never be a valid connection anymore
 
             active_lines_to_check = [
-                item
-                for item in active_lines_to_check
-                if x - item[-1].bottom_right[0] < constants.max_line_gap_size(unit_size)
+                item for item in active_lines_to_check if x - item[-1].bottom_right[0] < max_gap
             ]
             last_cleanup_at_x = x
 
-        is_short_line = current_staff_line.box[1][0] < constants.is_short_line(unit_size)
-        if is_short_line:
+        if current_staff_line.box[1][0] < short_line_limit:
             continue
         connected = False
         for active_line in active_lines_to_check:
@@ -835,7 +833,7 @@ def predict_other_anchors_from_clefs(
     anchor_symbols = [anchor.symbol for anchor in clef_anchors]
     clef_zones = init_zone(clef_anchors, image.shape)
     result = _find_five_line_groups(image, clef_zones, average_unit_size)
-    return [r for r in result if not r.is_overlapping_with_any(anchor_symbols)]
+    return filter_non_overlapping(result, anchor_symbols)
 
 
 # Positions across the page, as fraction of its width, to search for staffs without clef
@@ -861,11 +859,7 @@ def find_staffs_without_clef(
     zones = [
         range(int(f * width), min(width, int(f * width) + slice_width)) for f in slices_across_page
     ]
-    boxes = [
-        box
-        for box in _find_five_line_groups(image, zones, unit_size)
-        if not box.is_overlapping_with_any(raw_staffs)
-    ]
+    boxes = filter_non_overlapping(_find_five_line_groups(image, zones, unit_size), raw_staffs)
     anchors = filter_unusual_anchors(find_staff_anchors(staff_fragments, boxes, are_clefs=True))
     candidates = remove_duplicate_staffs(
         find_raw_staffs_by_connecting_line_fragments(anchors, staff_fragments)

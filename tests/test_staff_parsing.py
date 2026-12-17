@@ -1,13 +1,21 @@
+import os
 import unittest
+from unittest.mock import patch
 
 from homr.model import MultiStaff, Staff, StaffPoint
-from homr.staff_parsing import _assign_parts, _clean_up_voice, _measure_rests_like
+from homr.staff_parsing import (
+    _assign_parts,
+    _clean_up_voice,
+    _measure_rests_like,
+    _staff_worker_count,
+)
 from homr.system_repair import (
     _common_layout,
     _ensure_same_number_of_staffs,
     _unify_grand_staffs,
     find_missed_grandstaff_merges,
 )
+from homr.transformer.configs import Config
 from homr.transformer.vocabulary import EncodedSymbol
 from training.transformer.training_vocabulary import read_token_lines
 
@@ -507,3 +515,21 @@ timeSignature/4 . . . . ."""
             (1, 1): [EncodedSymbol("clef_F4")],
         }
         self.assertEqual([(1, 2)], find_missed_grandstaff_merges(staffs, raw))
+
+    def test_staff_worker_count_respects_budget_gpu_and_override(self) -> None:
+        cfg = Config()
+        cfg.use_gpu_inference = False
+        cfg.use_coreml_encoder = False
+
+        self.assertEqual(1, _staff_worker_count(cfg, 1))
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "4"}, clear=True):
+            self.assertEqual(4, _staff_worker_count(cfg, 6))
+            self.assertEqual(2, _staff_worker_count(cfg, 2))
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "1"}, clear=True):
+            self.assertEqual(1, _staff_worker_count(cfg, 6))
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "4", "HOMR_STAFF_WORKERS": "2"}, clear=True):
+            self.assertEqual(2, _staff_worker_count(cfg, 6))
+
+        cfg.use_gpu_inference = True
+        with patch.dict(os.environ, {"KD_ORT_THREADS": "4"}, clear=True):
+            self.assertEqual(1, _staff_worker_count(cfg, 6))

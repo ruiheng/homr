@@ -1,4 +1,5 @@
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -101,7 +102,7 @@ class ScoreDecoder:
         self.ignore_index = ignore_index
         self.config = config
         self.net = transformer
-        self.io_binding = self.net.io_binding()
+        self._thread_local = threading.local()
         self.max_seq_len = config.max_seq_len
         self.eos_token = config.eos_token
 
@@ -135,6 +136,13 @@ class ScoreDecoder:
             "attention",
         ]
 
+    def _get_io_binding(self) -> ort.IOBinding:
+        binding = getattr(self._thread_local, "io_binding", None)
+        if binding is None:
+            binding = self.net.io_binding()
+            self._thread_local.io_binding = binding
+        return binding
+
     def generate(
         self,
         start_tokens: NDArray,
@@ -145,89 +153,37 @@ class ScoreDecoder:
 
         if num_dims == 1:
             start_tokens = start_tokens[None, :]
+        if len(nonote_tokens.shape) == 1:
+            nonote_tokens = nonote_tokens[None, :]
 
-        b, t = start_tokens.shape
-
-        out_rhythm = start_tokens
-        out_pitch = nonote_tokens
-        out_lift = nonote_tokens
-        out_articulations = nonote_tokens
-        out_slurs = nonote_tokens
-        cache, kv_input_names, kv_output_names = self.init_cache()
+        cache_init, kv_input_names, kv_output_names = self.init_cache()
+        cache: list[Any] = list(cache_init)
         output_names = self.output_names + kv_output_names
         context = kwargs["context"]
-        context_reduced = kwargs["context"][:, :1]
+        context_reduced = context[:, :1]
 
+        nonote_id = int(nonote_tokens[0, -1])
+        last_tokens: tuple[int, int, int, int, int] = (
+            int(start_tokens[0, -1]),
+            nonote_id,
+            nonote_id,
+            nonote_id,
+            nonote_id,
+        )
         symbols: list[EncodedSymbol] = []
 
         for step in range(self.max_seq_len):
-            x_lift = out_lift[:, -1:]  # for all: shape=(1,1)
-            x_pitch = out_pitch[:, -1:]
-            x_rhythm = out_rhythm[:, -1:]
-            x_articulations = out_articulations[:, -1:]
-            x_slurs = out_slurs[:, -1:]
+            ctx = context if step == 0 else context_reduced
+            cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
+                step, last_tokens, ctx, cache, kv_input_names, output_names
+            )
 
-            # after the first step we don't pass the full context into the decoder
-            # x_transformers uses [:, :0] to split the context
-            # which caused a Reshape error when loading the onnx model
-            context = context if step == 0 else context_reduced
-
-            # Bind Inputs
-            self.io_binding.bind_cpu_input("rhythms", x_rhythm)
-            self.io_binding.bind_cpu_input("pitchs", x_pitch)
-            self.io_binding.bind_cpu_input("lifts", x_lift)
-            self.io_binding.bind_cpu_input("articulations", x_articulations)
-            self.io_binding.bind_cpu_input("slurs", x_slurs)
-            self.io_binding.bind_cpu_input("context", context)
-            self.io_binding.bind_cpu_input("cache_len", np.array([step], dtype=np.int64))
-            for name, cache_val in zip(kv_input_names, cache, strict=True):
-                self.io_binding.bind_ortvalue_input(name, cache_val)
-
-            # Bind Outputs
-            for name in output_names:
-                self.io_binding.bind_output(name, self.device, self.device_id)
-
-            # Run inference
-            self.net.run_with_iobinding(iobinding=self.io_binding)
-
-            # Get outputs
-            outputs = self.io_binding.get_outputs()
-            cache = outputs[7:]
-
-            # Greedy decoding: pick the highest logit directly for each output
-            rhythmsp = outputs[0].numpy()
-            pitchsp = outputs[1].numpy()
-            liftsp = outputs[2].numpy()
-            positionsp = outputs[3].numpy()
-            articulationsp = outputs[4].numpy()
-            slursp = outputs[5].numpy()
-            attention = outputs[6].numpy()
-
-            rhythm_sample = np.array([[rhythmsp[:, -1, :].argmax()]])
-            pitch_sample = np.array([[pitchsp[:, -1, :].argmax()]])
-            lift_sample = np.array([[liftsp[:, -1, :].argmax()]])
-            articulation_sample = np.array([[articulationsp[:, -1, :].argmax()]])
-            slur_sample = np.array([[slursp[:, -1, :].argmax()]])
-            position_sample = np.array([[positionsp[:, -1, :].argmax()]])
-
-            lift_token = detokenize(lift_sample, self.inv_lift_vocab)
-            pitch_token = detokenize(pitch_sample, self.inv_pitch_vocab)
-            rhythm_token = detokenize(rhythm_sample, self.inv_rhythm_vocab)
-            articulation_token = detokenize(articulation_sample, self.inv_articulation_vocab)
-            slur_token = detokenize(slur_sample, self.inv_slur_vocab)
-            position_token = detokenize(position_sample, self.inv_position_vocab)
-
-            if rhythm_sample[0][0] == self.eos_token:
+            r_next = int(np.argmax(r_log))
+            if r_next == self.eos_token:
                 break
 
-            symbol = EncodedSymbol(
-                rhythm=rhythm_token[0],
-                pitch=pitch_token[0],
-                lift=lift_token[0],
-                articulation=articulation_token[0],
-                slur=slur_token[0],
-                position=position_token[0],
-                coordinates=attention,
+            symbol, last_tokens = self._decode_step_symbol(
+                r_next, p_log, l_log, pos_log, a_log, s_log, attn
             )
             symbols.append(symbol)
             trimmed = _trim_degenerate_tail(symbols)
@@ -237,12 +193,6 @@ class ScoreDecoder:
                     f"(trimmed {len(symbols) - len(trimmed)} repeated symbols)"
                 )
                 return trimmed
-
-            out_lift = np.concatenate((out_lift, lift_sample), axis=-1)
-            out_pitch = np.concatenate((out_pitch, pitch_sample), axis=-1)
-            out_rhythm = np.concatenate((out_rhythm, rhythm_sample), axis=-1)
-            out_articulations = np.concatenate((out_articulations, articulation_sample), axis=-1)
-            out_slurs = np.concatenate((out_slurs, slur_sample), axis=-1)
 
         return symbols
 
@@ -255,20 +205,21 @@ class ScoreDecoder:
         kv_input_names: list[str],
         output_names: list[str],
     ) -> tuple[list[Any], NDArray, NDArray, NDArray, NDArray, NDArray, NDArray, NDArray]:
+        binding = self._get_io_binding()
         r_id, p_id, l_id, a_id, s_id = last_tokens
-        self.io_binding.bind_cpu_input("rhythms", np.array([[r_id]], dtype=np.int64))
-        self.io_binding.bind_cpu_input("pitchs", np.array([[p_id]], dtype=np.int64))
-        self.io_binding.bind_cpu_input("lifts", np.array([[l_id]], dtype=np.int64))
-        self.io_binding.bind_cpu_input("articulations", np.array([[a_id]], dtype=np.int64))
-        self.io_binding.bind_cpu_input("slurs", np.array([[s_id]], dtype=np.int64))
-        self.io_binding.bind_cpu_input("context", context_step)
-        self.io_binding.bind_cpu_input("cache_len", np.array([step], dtype=np.int64))
+        binding.bind_cpu_input("rhythms", np.array([[r_id]], dtype=np.int64))
+        binding.bind_cpu_input("pitchs", np.array([[p_id]], dtype=np.int64))
+        binding.bind_cpu_input("lifts", np.array([[l_id]], dtype=np.int64))
+        binding.bind_cpu_input("articulations", np.array([[a_id]], dtype=np.int64))
+        binding.bind_cpu_input("slurs", np.array([[s_id]], dtype=np.int64))
+        binding.bind_cpu_input("context", context_step)
+        binding.bind_cpu_input("cache_len", np.array([step], dtype=np.int64))
         for name, cache_val in zip(kv_input_names, cache, strict=True):
-            self.io_binding.bind_ortvalue_input(name, cache_val)
+            binding.bind_ortvalue_input(name, cache_val)
         for name in output_names:
-            self.io_binding.bind_output(name, self.device, self.device_id)
-        self.net.run_with_iobinding(iobinding=self.io_binding)
-        outputs = self.io_binding.get_outputs()
+            binding.bind_output(name, self.device, self.device_id)
+        self.net.run_with_iobinding(iobinding=binding)
+        outputs = binding.get_outputs()
         return (
             outputs[7:],
             outputs[0].numpy()[0, -1, :],
@@ -540,7 +491,12 @@ class ScoreDecoder:
 
             for cum_lp, last_tokens, cache, bar_syms in active:
                 next_cache, r_log, p_log, l_log, pos_log, a_log, s_log, attn = self._run_step(
-                    step, last_tokens, ctx, cache, kv_input_names, output_names
+                    step,
+                    last_tokens,
+                    ctx,
+                    cache,
+                    kv_input_names,
+                    output_names,
                 )
                 top_k = _top_k_probs(r_log, k=1 + max_alts_per_step)
                 top1_id, top1_prob = top_k[0]

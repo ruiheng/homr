@@ -36,10 +36,8 @@ class Staff2Score:
             context = context.astype(context_dtype)
         return context
 
-    def predict(self, image: NDArray) -> list[EncodedSymbol]:
-        """
-        Inference an image (NDArray) using Tromr.
-        """
+    def predict_with_context(self, image: NDArray) -> tuple[list[EncodedSymbol], NDArray]:
+        """Inference an image (NDArray) using Tromr and return `(symbols, encoder_context)`."""
         t0 = perf_counter()
 
         # Create special tokens
@@ -63,6 +61,13 @@ class Staff2Score:
 
         eprint(f"Inference Time Tromr: {perf_counter()-t0}")
 
+        return out, context
+
+    def predict(self, image: NDArray) -> list[EncodedSymbol]:
+        """
+        Inference an image (NDArray) using Tromr.
+        """
+        out, _ = self.predict_with_context(image)
         return out
 
 

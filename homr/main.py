@@ -24,6 +24,7 @@ from homr.bounding_boxes import (
     RotatedBoundingBox,
     create_bounding_ellipses,
     create_rotated_bounding_boxes,
+    filter_non_overlapping,
 )
 from homr.debug import Debug
 from homr.model import InputPredictions, MultiStaff, Note, Staff
@@ -306,12 +307,9 @@ def detect_single_staffs(image_path: str, config: ProcessingConfig) -> SingleSta
 
     all_noteheads = [notehead.notehead for notehead in noteheads_with_stems]
     all_stems = [note.stem for note in noteheads_with_stems if note.stem is not None]
-    bar_lines_or_rests = [
-        line
-        for line in symbols.bar_lines
-        if not line.is_overlapping_with_any(all_noteheads)
-        and not line.is_overlapping_with_any(all_stems)
-    ]
+    bar_lines_or_rests = filter_non_overlapping(
+        filter_non_overlapping(symbols.bar_lines, all_noteheads), all_stems
+    )
     bar_line_boxes = detect_bar_lines(bar_lines_or_rests, average_note_head_height)
     debug.write_bounding_boxes_alternating_colors("bar_lines", bar_line_boxes)
     eprint("Found " + str(len(bar_line_boxes)) + " bar lines")

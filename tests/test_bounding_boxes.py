@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from homr.bounding_boxes import BoundingEllipse, RotatedBoundingBox
+from homr.bounding_boxes import BoundingEllipse, RotatedBoundingBox, filter_non_overlapping
 
 empty = np.array([])
 
@@ -55,3 +55,17 @@ class TestBoundingBoxes(unittest.TestCase):
         )
         ellipse2 = BoundingEllipse(((536.93896484375, 470.5845947265625), (13, 17), 5), empty)
         self.assertFalse(box2.is_overlapping(ellipse2))
+
+    def test_filter_non_overlapping_matches_exact_overlap(self) -> None:
+        boxes = [
+            RotatedBoundingBox(((100, 200), (10, 10), 0), empty),
+            RotatedBoundingBox(((110, 200), (10, 10), 0), empty),
+            RotatedBoundingBox(((200, 200), (10, 10), 0), empty),
+            RotatedBoundingBox(((570, 507), (2, 60), -5), empty),
+        ]
+        obstacles = [
+            BoundingEllipse(((100, 200), (10, 10), 0), empty),
+            BoundingEllipse(((537, 471), (13, 17), 5), empty),
+        ]
+        expected = [b for b in boxes if not b.is_overlapping_with_any(obstacles)]
+        self.assertEqual(expected, filter_non_overlapping(boxes, obstacles))
