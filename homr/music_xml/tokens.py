@@ -200,11 +200,23 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
             continue
         counts = Counter(length_val for length_val, _ in sample)
         mode_len, mode_count = counts.most_common(1)[0]
-        if mode_len == exp or mode_len not in _STANDARD_METER_LENGTHS:
+        # Allow 4/2 (double alla breve, 2 whole notes) specifically when OCR read 2/2 (/2 denominator),
+        # never allowing merged 4/4 bars without barlines to turn into 8/4.
+        is_double_alla_breve = (
+            mode_len == Fraction(2, 1)
+            and exp == Fraction(1, 1)
+            and any(sym.rhythm == "timeSignature2/2" for sym in ts_syms)
+        )
+        if mode_len == exp or (mode_len not in _STANDARD_METER_LENGTHS and not is_double_alla_breve):
             continue
         if mode_count < 3 or mode_count * 4 < len(sample) * 3:
             continue
-        exp_supported = sum(1 for _, voice_durs in sample if exp in voice_durs)
+        if is_double_alla_breve:
+            # In a true 4/2 fugue, whole-note rests or half-bar inner voices naturally sum to 1 (= 2/2)
+            # inside bars whose sounding voices reach 2 (= 4/2); only bars bounded by 2/2 support 2/2.
+            exp_supported = sum(1 for _, voice_durs in sample if max(voice_durs) == exp)
+        else:
+            exp_supported = sum(1 for _, voice_durs in sample if exp in voice_durs)
         if exp_supported * 20 >= len(sample) * 3:  # >= 15%
             continue
         for sym in ts_syms:
@@ -285,6 +297,125 @@ def _measure_target_lengths(
     ]
 
 
+_SIBLING_VOICE_POS: dict[str, str] = {
+    "upper": "upper2",
+    "upper2": "upper",
+    "lower": "lower2",
+    "lower2": "lower",
+}
+
+_BINARY_REST_BY_LEN: dict[Fraction, str] = {
+    Fraction(1, 1): "rest_1",
+    Fraction(3, 4): "rest_2.",
+    Fraction(1, 2): "rest_2",
+    Fraction(3, 8): "rest_4.",
+    Fraction(1, 4): "rest_4",
+    Fraction(3, 16): "rest_8.",
+    Fraction(1, 8): "rest_8",
+    Fraction(3, 32): "rest_16.",
+    Fraction(1, 16): "rest_16",
+    Fraction(1, 32): "rest_32",
+}
+
+
+def _split_leading_bar_rest_voice(
+    measure: list[SymbolChord], target: Fraction
+) -> list[SymbolChord]:
+    """Separate a full-bar rest wrongly placed on the same voice as subsequent pitched notes.
+
+    In fugue openings (e.g., Bach BWV 890 m.1 in 3/4), TrOMR occasionally tags an upper
+    whole-bar rest with the entering voice's position (e.g., ``upper2``), placing
+    ``rest_2.`` (3/4) in series before 5 eighth notes (5/8) on ``upper2`` (= 11/8).
+    When the sibling voice on the same staff is completely unused in the measure, move
+    that leading full-bar rest to the sibling voice; if the pitched tail is shorter than
+    ``target`` by a clean single binary rest (<= target / 2) and the opposite staff fills
+    the bar (confirming a full bar rather than a pickup), prepend that missing opening rest.
+    """
+    if target <= 0:
+        return measure
+    pos_events: dict[str, list[tuple[int, list[EncodedSymbol]]]] = defaultdict(list)
+    for gi, group in enumerate(measure):
+        if not group.is_notes():
+            continue
+        by_pos: dict[str, list[EncodedSymbol]] = defaultdict(list)
+        for s in group.timed():
+            by_pos[s.position].append(s)
+        for pos, syms in by_pos.items():
+            pos_events[pos].append((gi, syms))
+
+    moves: dict[int, tuple[EncodedSymbol, str]] = {}
+    prepends: dict[int, EncodedSymbol] = {}
+    other_staff_full = {
+        "upper": any(
+            sum(min(length(s) for s in syms) for _, syms in pos_events.get(p, [])) >= target
+            for p in ("lower", "lower2")
+        ),
+        "lower": any(
+            sum(min(length(s) for s in syms) for _, syms in pos_events.get(p, [])) >= target
+            for p in ("upper", "upper2")
+        ),
+    }
+
+    for pos, evs in pos_events.items():
+        sibling = _SIBLING_VOICE_POS.get(pos)
+        if sibling is None or sibling in pos_events or len(evs) < 2:
+            continue
+        first_gi, first_syms = evs[0]
+        if len(first_syms) != 1:
+            continue
+        first_rest = first_syms[0]
+        if not first_rest.rhythm.startswith("rest"):
+            continue
+        rest_dur = length(first_rest)
+        is_full_rest = rest_dur == target or (first_rest.rhythm == "rest_1" and target <= 1)
+        if not is_full_rest:
+            continue
+        tail_evs = evs[1:]
+        if not any(not s.rhythm.startswith("rest") for _, syms in tail_evs for s in syms):
+            continue
+        tail_dur = sum((min(length(s) for s in syms) for _, syms in tail_evs), Fraction(0))
+        if not (0 < tail_dur <= target):
+            continue
+        moves[id(first_rest)] = (first_rest, sibling)
+        gap = target - tail_dur
+        staff_key = "upper" if pos.startswith("upper") else "lower"
+        rest_tok = _BINARY_REST_BY_LEN.get(gap)
+        if (
+            rest_tok is not None
+            and 0 < gap <= target / 2
+            and other_staff_full[staff_key]
+        ):
+            first_tail_gi = tail_evs[0][0]
+            prepends[first_tail_gi] = EncodedSymbol(rest_tok, "_", "_", "_", "_", pos)
+
+    if not moves:
+        return measure
+
+    out: list[SymbolChord] = []
+    for gi, group in enumerate(measure):
+        if gi in prepends:
+            out.append(SymbolChord([prepends[gi]]))
+        if any(id(s) in moves for s in group.symbols):
+            new_syms = [
+                EncodedSymbol(
+                    s.rhythm,
+                    s.pitch,
+                    s.lift,
+                    s.articulation,
+                    s.slur,
+                    moves[id(s)][1],
+                    s.image_coordinates,
+                )
+                if id(s) in moves
+                else s
+                for s in group.symbols
+            ]
+            out.append(SymbolChord(new_syms, group.start))
+        else:
+            out.append(group)
+    return out
+
+
 def _set_start_times(
     groups: list[SymbolChord], expected_length: Fraction | None = None
 ) -> list[SymbolChord]:
@@ -304,7 +435,8 @@ def _set_start_times(
     targets = _measure_target_lengths(measures, expected_length)
     result: list[SymbolChord] = []
     for measure, target in zip(measures, targets, strict=True):
-        result.extend(_set_measure_start_times(measure, target))
+        repaired = _split_leading_bar_rest_voice(measure, target)
+        result.extend(_set_measure_start_times(repaired, target))
     return result
 
 

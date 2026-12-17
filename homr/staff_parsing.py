@@ -35,7 +35,11 @@ from homr.staff_tta import (
     is_compatible_rhythmic_branch,
     refine_anomalous_staffs,
 )
-from homr.system_repair import _layout, find_missed_grandstaff_merges
+from homr.system_repair import (
+    _layout,
+    find_false_grandstaff_splits,
+    find_missed_grandstaff_merges,
+)
 from homr.transformer.configs import Config, default_config
 from homr.transformer.decoder_inference import DecoderSnapshot
 from homr.transformer.staff2score import Staff2Score, TracedStaffPrediction
@@ -748,6 +752,80 @@ def parse_staffs(
                     new_prep[key] = (staff_image, transformed_staff, staff_to_page)
             raw_results = new_raw
             prepared_base = new_prep
+
+        splits = find_false_grandstaff_splits(staffs, raw_results)
+        if splits:
+            split_set = set(splits)
+            new_staffs_s: list[MultiStaff] = []
+            reparse_s_targets: list[int] = []
+            old_to_new_s: dict[tuple[int, int], tuple[int, int]] = {}
+            for si, row in enumerate(staffs):
+                if si in split_set:
+                    halves = row.staffs[0].split()
+                    if halves is not None:
+                        upper_s, lower_s = halves
+                        u_idx = len(new_staffs_s)
+                        new_staffs_s.append(
+                            MultiStaff([upper_s], [], certain=False, separate_after=True)
+                        )
+                        l_idx = len(new_staffs_s)
+                        new_staffs_s.append(
+                            MultiStaff(
+                                [lower_s], [], certain=False, separate_after=row.separate_after
+                            )
+                        )
+                        reparse_s_targets.extend([u_idx, l_idx])
+                        continue
+                new_si = len(new_staffs_s)
+                new_staffs_s.append(row)
+                for pos in range(len(row.staffs)):
+                    old_to_new_s[si, pos] = (new_si, pos)
+
+            if reparse_s_targets:
+                eprint(
+                    f"Split {len(reparse_s_targets) // 2} low-confidence same-clef grand-staff merge(s)"
+                )
+                new_raw_s: dict[tuple[int, int], list[EncodedSymbol]] = {}
+                new_prep_s: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
+                for old_key, new_key in old_to_new_s.items():
+                    if old_key in raw_results:
+                        new_raw_s[new_key] = raw_results[old_key]
+                    if old_key in prepared_base:
+                        new_prep_s[new_key] = prepared_base[old_key]
+                staffs = new_staffs_s
+                regions = StaffRegions(staffs)
+                reparse_s_tasks: list[
+                    tuple[tuple[int, int], int, NDArray, Staff, PointMapping]
+                ] = []
+                for new_si in reparse_s_targets:
+                    single_staff = staffs[new_si].staffs[0]
+                    staff_image, transformed_staff, staff_to_page = prepare_staff_image(
+                        debug, i, single_staff, image, regions=regions
+                    )
+                    reparse_s_tasks.append(
+                        ((new_si, 0), i, staff_image, transformed_staff, staff_to_page)
+                    )
+                    i += 1
+                for (
+                    key,
+                    _,
+                    result_staff,
+                    staff_image,
+                    transformed_staff,
+                    staff_to_page,
+                ) in _recognize_prepared_batch(
+                    debug,
+                    reparse_s_tasks,
+                    config,
+                    page_to_input_image,
+                    encoded_contexts,
+                    traced_predictions=traced_predictions,
+                ):
+                    if len(result_staff) > 0:
+                        new_raw_s[key] = result_staff
+                        new_prep_s[key] = (staff_image, transformed_staff, staff_to_page)
+                raw_results = new_raw_s
+                prepared_base = new_prep_s
 
     parts = [tuple(range(len(row.staffs))) for row in staffs]
     if len({len(staff.staffs) for staff in staffs}) > 1:

@@ -276,6 +276,7 @@ class Staff(DebugDrawable):
         self.average_unit_size = np.median([p.average_unit_size for p in grid])
         self.symbols: list[SymbolOnStaff] = []
         self.is_grandstaff = False
+        self.grandstaff_prob = 1.0
         self._y_tolerance = constants.max_number_of_ledger_lines * self.average_unit_size
         self._grid_xs: list[float] = [p.x for p in grid]
         self._grid_sorted: bool = all(
@@ -398,7 +399,10 @@ class Staff(DebugDrawable):
         return str(self)
 
     def copy(self) -> "Staff":
-        return Staff(self.grid)
+        copied = Staff(self.grid)
+        copied.is_grandstaff = self.is_grandstaff
+        copied.grandstaff_prob = self.grandstaff_prob
+        return copied
 
     def transform_coordinates(
         self,
@@ -432,11 +436,13 @@ class Staff(DebugDrawable):
                 new_symbols.append(sym_copy)
             copy.symbols = new_symbols
             copy.is_grandstaff = self.is_grandstaff
+            copy.grandstaff_prob = self.grandstaff_prob
             return copy
 
         copy = Staff([point.transform_coordinates(transformation) for point in self.grid])
         copy.symbols = [symbol.transform_coordinates(transformation) for symbol in self.symbols]
         copy.is_grandstaff = self.is_grandstaff
+        copy.grandstaff_prob = self.grandstaff_prob
         return copy
 
 

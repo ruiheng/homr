@@ -548,3 +548,38 @@ def find_missed_grandstaff_merges(
     if not merges or (len(grand_rows) + len(merges)) * 2 < resulting_systems:
         return []
     return merges
+
+
+def find_false_grandstaff_splits(
+    staffs: list[MultiStaff],
+    raw_results: dict[tuple[int, int], list[EncodedSymbol]],
+    max_grandstaff_prob: float = 0.80,
+) -> list[int]:
+    """Detect low-confidence grand-staff merges that are actually two same-clef single staffs.
+
+    Mirror image of ``find_missed_grandstaff_merges``: when two tightly-spaced unbraced
+    single-clef staves (e.g., two consecutive bass-clef LH lines in a primer) are merged
+    with marginal CNN confidence (``grandstaff_prob < max_grandstaff_prob``), the page has
+    no standard ``(clef_G2, clef_F4)`` grand staff, and TrOMR decodes matching same clefs
+    ``(clef_F4, clef_F4)`` or ``(clef_G2, clef_G2)`` on both halves, return their row
+    indices so ``parse_staffs`` can split and re-decode them as independent single staves.
+    """
+    has_standard_grand = any(
+        _leading_clefs_of(raw_results.get((si, 0), [])) == ("clef_G2", "clef_F4")
+        for si, row in enumerate(staffs)
+        if _layout(row) == (True,) and len(row.staffs) == 1
+    )
+    if has_standard_grand:
+        return []
+
+    splits: list[int] = []
+    for si, row in enumerate(staffs):
+        if _layout(row) != (True,) or len(row.staffs) != 1:
+            continue
+        staff = row.staffs[0]
+        if staff.grandstaff_prob >= max_grandstaff_prob:
+            continue
+        clefs = _leading_clefs_of(raw_results.get((si, 0), []))
+        if clefs in {("clef_F4", "clef_F4"), ("clef_G2", "clef_G2")}:
+            splits.append(si)
+    return splits

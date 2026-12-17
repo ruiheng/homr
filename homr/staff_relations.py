@@ -188,19 +188,42 @@ def _select_grand_staffs(pairs: list[tuple[int, int]], probabilities: NDArray) -
     return selected
 
 
-def _merge_grand_staff(upper: Staff, lower: Staff) -> Staff:
+def _merge_grand_staff(upper: Staff, lower: Staff, prob: float = 1.0) -> Staff:
     """Merge upper and lower staffs into a grand staff across their full x union."""
-    return upper.merge(lower)
+    merged = upper.merge(lower)
+    merged.grandstaff_prob = float(prob)
+    return merged
+
+
+def _widths_compatible_for_system(a: Staff, b: Staff) -> bool:
+    """Two staffs in the same parallel system share roughly the same horizontal span."""
+    wa = max(0.0, a.max_x - a.min_x)
+    wb = max(0.0, b.max_x - b.min_x)
+    max_w = max(wa, wb)
+    if max_w <= 0:
+        return True
+    return min(wa, wb) >= 0.78 * max_w  # noqa: PLR2004
 
 
 def group_staffs(
     staffs: list[Staff], pairs: list[tuple[int, int]], probabilities: NDArray
 ) -> list[MultiStaff]:
     """
-    Joins the staffs of a pair into one system if the model doesn't see them as separate,
-    and merges the pairs which it sees as grand staffs. A system of several staffs is certain
-    if the model is sure that all its pairs belong together.
+    Selects non-overlapping grand staffs first, then joins pairs into one system:
+    - Selected grand-staff pairs always belong to the same system.
+    - Non-grand-staff pairs join two systems only when SAME_SYSTEM beats SEPARATE
+      (so a rejected GRAND_STAFF candidate whose endpoints already belong to higher-
+      confidence grand staffs cannot hijack system merging via ``p[SEPARATE] < 0.5``)
+      and their horizontal widths are compatible (parallel system voices align).
     """
+    selected_grand_indices = _select_grand_staffs(pairs, probabilities)
+    selected_grand_set = set(selected_grand_indices)
+    grand_staffs = {pairs[k][0]: pairs[k][1] for k in selected_grand_indices}
+    grand_probs = {
+        pairs[k][0]: float(probabilities[k][GRAND_STAFF]) for k in selected_grand_indices
+    }
+    lower_staffs = set(grand_staffs.values())
+
     system_of = list(range(len(staffs)))
 
     def find(i: int) -> int:
@@ -208,11 +231,12 @@ def group_staffs(
             i = system_of[i]
         return i
 
-    for (i, j), p in zip(pairs, probabilities, strict=True):
-        if p[SEPARATE] < 0.5:  # noqa: PLR2004
+    for k, ((i, j), p) in enumerate(zip(pairs, probabilities, strict=True)):
+        if k in selected_grand_set:
             system_of[find(j)] = find(i)
-    grand_staffs = {pairs[k][0]: pairs[k][1] for k in _select_grand_staffs(pairs, probabilities)}
-    lower_staffs = set(grand_staffs.values())
+        elif p[SAME_SYSTEM] > p[SEPARATE] and _widths_compatible_for_system(staffs[i], staffs[j]):
+            system_of[find(j)] = find(i)
+
     systems: dict[int, list[Staff]] = {}
     members: dict[int, set[int]] = {}
     for i, staff in enumerate(staffs):
@@ -221,7 +245,9 @@ def group_staffs(
         if i in lower_staffs:
             continue
         if i in grand_staffs:
-            staff = _merge_grand_staff(staff, staffs[grand_staffs[i]])  # noqa: PLW2901
+            staff = _merge_grand_staff(  # noqa: PLW2901
+                staff, staffs[grand_staffs[i]], prob=grand_probs[i]
+            )
         systems.setdefault(root, []).append(staff)
     uncertain = {
         find(i)
