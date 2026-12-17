@@ -185,3 +185,65 @@ class TestServeMode(unittest.TestCase):
                 seen_calls,
                 [([ok_img], False), ([empty_img], False), ([boom_img], True)],
             )
+
+    def test_serve_mode_isolates_os_fd1_from_native_noise_and_download_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_img = os.path.join(tmp, "ok.png")
+            with open(ok_img, "wb") as fh:
+                fh.write(b"png")
+
+            proto_path = os.path.join(tmp, "proto.out")
+            err_path = os.path.join(tmp, "err.out")
+
+            def noisy_download(*_args: object, **_kwargs: object) -> None:
+                os.write(out_fh.fileno(), b"native download noise\n")
+                print("python download noise")
+
+            def noisy_run_homr(
+                _images: list[str],
+                _config: object,
+                _xml_args: object,
+                *,
+                merge: bool = True,
+            ) -> None:
+                _ = merge
+                os.write(out_fh.fileno(), b"native ort/cv2 noise\n")
+                print("python inference noise")
+
+            req_lines = (
+                json.dumps({"id": 7, "images": [ok_img], "perPage": True})
+                + "\n"
+                + json.dumps({"cmd": "shutdown"})
+                + "\n"
+            )
+            with (
+                open(proto_path, "w+", encoding="utf-8") as out_fh,
+                open(err_path, "w+", encoding="utf-8") as err_fh,
+                mock.patch("sys.argv", ["homr", "--no-title", "--serve"]),
+                mock.patch("sys.stdin", io.StringIO(req_lines)),
+                mock.patch("sys.stdout", out_fh),
+                mock.patch("sys.stderr", err_fh),
+                mock.patch("homr.main.download_weights", side_effect=noisy_download),
+                mock.patch("homr.main.run_homr", side_effect=noisy_run_homr),
+            ):
+                main()
+                out_fh.flush()
+                err_fh.flush()
+                out_fh.seek(0)
+                err_fh.seek(0)
+                proto_text = out_fh.read()
+                err_text = err_fh.read()
+
+            replies = [json.loads(line) for line in proto_text.strip().splitlines()]
+            self.assertEqual(
+                replies,
+                [
+                    {"ready": True},
+                    {"id": 7, "ok": True, "exitCode": 0},
+                    {"ok": True, "shutdown": True},
+                ],
+            )
+            self.assertIn("native download noise", err_text)
+            self.assertIn("python download noise", err_text)
+            self.assertIn("native ort/cv2 noise", err_text)
+            self.assertIn("python inference noise", err_text)

@@ -1,13 +1,17 @@
 import argparse
 import glob
+import io
 import json
 import os
 import sys
 import traceback
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from typing import TextIO
 
 import cv2
 import numpy as np
@@ -515,57 +519,122 @@ def run_homr(
         eprint(f"Saved the generated musicxml at {output_path}")
 
 
+@contextmanager
+def _protocol_stdout() -> Iterator[TextIO]:
+    """Isolate the JSONL protocol stream on original stdout from OS fd-1 noise."""
+    orig_stdout = sys.stdout
+    orig_stdout.flush()
+    sys.stderr.flush()
+    out_fd: int | None = None
+    err_fd: int | None = None
+    try:
+        out_fd = orig_stdout.fileno()
+        err_fd = sys.stderr.fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        out_fd = None
+        err_fd = None
+
+    if out_fd is None or err_fd is None or out_fd == err_fd:
+        sys.stdout = sys.stderr
+        try:
+            yield orig_stdout
+        finally:
+            sys.stdout = orig_stdout
+        return
+
+    proto_fd = os.dup(out_fd)
+    proto_out: TextIO | None = None
+    try:
+        os.dup2(err_fd, out_fd)
+        proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr
+        yield proto_out
+    finally:
+        try:
+            sys.stdout.flush()
+        except OSError:
+            pass
+        if proto_out is not None:
+            try:
+                proto_out.flush()
+            except OSError:
+                pass
+            try:
+                os.dup2(proto_out.fileno(), out_fd)
+            except OSError:
+                pass
+            try:
+                proto_out.close()
+            except OSError:
+                pass
+        else:
+            try:
+                os.dup2(proto_fd, out_fd)
+            except OSError:
+                pass
+            try:
+                os.close(proto_fd)
+            except OSError:
+                pass
+        sys.stdout = orig_stdout
+
+
 def serve_homr(
     config: ProcessingConfig,
     xml_generator_args: XmlGeneratorArguments,
     *,
     default_per_page: bool = False,
+    proto_out: TextIO | None = None,
 ) -> None:
     """Long-lived JSONL worker loop keeping Python + ONNX sessions warm across jobs."""
-    proto_out = sys.stdout
-    sys.stdout = sys.stderr
+    with ExitStack() as stack:
+        out = proto_out if proto_out is not None else stack.enter_context(_protocol_stdout())
 
-    def _reply(payload: dict[str, object]) -> None:
-        proto_out.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        proto_out.flush()
+        def _reply(payload: dict[str, object]) -> None:
+            out.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            out.flush()
 
-    try:
-        _reply({"ready": True})
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            req_id: object = None
-            try:
-                req = json.loads(line)
-                if not isinstance(req, dict):
-                    raise InvalidProgramArgumentException("Serve request must be a JSON object")
-                if req.get("cmd") == "shutdown":
-                    _reply({"ok": True, "shutdown": True})
-                    break
-                req_id = req.get("id")
-                raw_images = req.get("images")
-                if not isinstance(raw_images, list) or not raw_images:
-                    raise InvalidProgramArgumentException("Serve request requires non-empty images")
-                per_page = bool(req.get("perPage", default_per_page))
-                images_to_run: list[str] = []
-                for item in raw_images:
-                    if not isinstance(item, str) or not os.path.isfile(item):
-                        raise InvalidProgramArgumentException(f"{item} is not a valid file")
-                    if item.lower().endswith(".pdf"):
-                        images_to_run += render_pdf_to_image(item)
-                    else:
-                        images_to_run.append(item)
-                run_homr(images_to_run, config, xml_generator_args, merge=not per_page)
-                _reply({"id": req_id, "ok": True, "exitCode": 0})
-            except (InvalidProgramArgumentException, NoStaffDetectedError) as exc:
-                eprint(str(exc))
-                _reply({"id": req_id, "ok": False, "exitCode": 2, "error": str(exc)})
-            except Exception as exc:
-                traceback.print_exc(file=sys.stderr)
-                _reply({"id": req_id, "ok": False, "exitCode": 1, "error": str(exc)})
-    finally:
-        sys.stdout = proto_out
+        try:
+            _reply({"ready": True})
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                req_id: object = None
+                try:
+                    req = json.loads(line)
+                    if not isinstance(req, dict):
+                        raise InvalidProgramArgumentException("Serve request must be a JSON object")
+                    if req.get("cmd") == "shutdown":
+                        _reply({"ok": True, "shutdown": True})
+                        break
+                    req_id = req.get("id")
+                    raw_images = req.get("images")
+                    if not isinstance(raw_images, list) or not raw_images:
+                        raise InvalidProgramArgumentException(
+                            "Serve request requires non-empty images"
+                        )
+                    per_page = bool(req.get("perPage", default_per_page))
+                    images_to_run: list[str] = []
+                    for item in raw_images:
+                        if not isinstance(item, str) or not os.path.isfile(item):
+                            raise InvalidProgramArgumentException(f"{item} is not a valid file")
+                        if item.lower().endswith(".pdf"):
+                            images_to_run += render_pdf_to_image(item)
+                        else:
+                            images_to_run.append(item)
+                    run_homr(images_to_run, config, xml_generator_args, merge=not per_page)
+                    _reply({"id": req_id, "ok": True, "exitCode": 0})
+                except (InvalidProgramArgumentException, NoStaffDetectedError) as exc:
+                    eprint(str(exc))
+                    _reply({"id": req_id, "ok": False, "exitCode": 2, "error": str(exc)})
+                except BrokenPipeError:
+                    raise
+                except Exception as exc:
+                    traceback.print_exc(file=sys.stderr)
+                    _reply({"id": req_id, "ok": False, "exitCode": 1, "error": str(exc)})
+        except BrokenPipeError:
+            return
 
 
 def main() -> None:
@@ -637,53 +706,63 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    force_gpu = args.gpu == GpuSupport.FORCE
-    auto_gpu = args.gpu == GpuSupport.AUTO
+    with ExitStack() as stack:
+        proto_out: TextIO | None = None
+        if args.serve:
+            proto_out = stack.enter_context(_protocol_stdout())
 
-    # CUDA/ROCm speeds up the whole pipeline. CoreML only helps segnet: the fp16
-    # models the GPU path uses are slower on the CPU EP than the fp32 ones,
-    # and the CoreML EP cannot run the decoder (see Segnet for details).
-    transformer_use_gpu = force_gpu or (auto_gpu and (cuda_available() or rocm_available()))
-    segnet_use_gpu = force_gpu or (
-        auto_gpu and (cuda_available() or rocm_available() or coreml_available())
-    )
-    # The CoreML encoder is a separate opt-in and only applies when the
-    # transformer isn't already on CUDA/ROCm.
-    coreml_encoder = args.coreml_encoder and not transformer_use_gpu and coreml_available()
+        force_gpu = args.gpu == GpuSupport.FORCE
+        auto_gpu = args.gpu == GpuSupport.AUTO
 
-    download_weights(segnet_use_gpu, transformer_use_gpu, coreml_encoder)
+        # CUDA/ROCm speeds up the whole pipeline. CoreML only helps segnet: the fp16
+        # models the GPU path uses are slower on the CPU EP than the fp32 ones,
+        # and the CoreML EP cannot run the decoder (see Segnet for details).
+        transformer_use_gpu = force_gpu or (auto_gpu and (cuda_available() or rocm_available()))
+        segnet_use_gpu = force_gpu or (
+            auto_gpu and (cuda_available() or rocm_available() or coreml_available())
+        )
+        # The CoreML encoder is a separate opt-in and only applies when the
+        # transformer isn't already on CUDA/ROCm.
+        coreml_encoder = args.coreml_encoder and not transformer_use_gpu and coreml_available()
 
-    if not args.no_title:
-        download_ocr_weights()
+        download_weights(segnet_use_gpu, transformer_use_gpu, coreml_encoder)
 
-    if args.init:
-        eprint("Init finished")
-        return
+        if not args.no_title:
+            download_ocr_weights()
 
-    config = ProcessingConfig(
-        args.debug,
-        args.cache,
-        args.write_staff_positions,
-        args.read_staff_positions,
-        -1,
-        transformer_use_gpu,
-        segnet_use_gpu,
-        coreml_encoder,
-        not args.no_title,
-    )
+        if args.init:
+            eprint("Init finished")
+            return
 
-    xml_generator_args = XmlGeneratorArguments(
-        args.output_large_page, args.output_metronome, args.output_tempo
-    )
-    if args.debug:
-        eprint(f"Using Log Level {2} for OnnxRuntime")
-        ort.set_default_logger_severity(2)
-    else:
-        ort.set_default_logger_severity(3)
+        config = ProcessingConfig(
+            args.debug,
+            args.cache,
+            args.write_staff_positions,
+            args.read_staff_positions,
+            -1,
+            transformer_use_gpu,
+            segnet_use_gpu,
+            coreml_encoder,
+            not args.no_title,
+        )
 
-    if args.serve:
-        serve_homr(config, xml_generator_args, default_per_page=args.per_page)
-        return
+        xml_generator_args = XmlGeneratorArguments(
+            args.output_large_page, args.output_metronome, args.output_tempo
+        )
+        if args.debug:
+            eprint(f"Using Log Level {2} for OnnxRuntime")
+            ort.set_default_logger_severity(2)
+        else:
+            ort.set_default_logger_severity(3)
+
+        if args.serve:
+            serve_homr(
+                config,
+                xml_generator_args,
+                default_per_page=args.per_page,
+                proto_out=proto_out,
+            )
+            return
 
     if not args.image:
         eprint("No image provided")
