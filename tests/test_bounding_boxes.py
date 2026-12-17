@@ -2,7 +2,12 @@ import unittest
 
 import numpy as np
 
-from homr.bounding_boxes import BoundingEllipse, RotatedBoundingBox, filter_non_overlapping
+from homr.bounding_boxes import (
+    BoundingEllipse,
+    RotatedBoundingBox,
+    TouchFilter,
+    filter_non_overlapping,
+)
 
 empty = np.array([])
 
@@ -69,3 +74,25 @@ class TestBoundingBoxes(unittest.TestCase):
         ]
         expected = [b for b in boxes if not b.is_overlapping_with_any(obstacles)]
         self.assertEqual(expected, filter_non_overlapping(boxes, obstacles))
+
+    def test_touch_filter_empty_boxes_and_missing_query_aabb(self) -> None:
+        query = RotatedBoundingBox(((100, 200), (10, 10), 0), empty)
+
+        empty_filter = TouchFilter([])
+        self.assertEqual([], empty_filter.candidates(query).tolist())
+        self.assertEqual([], empty_filter.candidates(query, start=1).tolist())
+
+        boxes = [
+            RotatedBoundingBox(((100, 200), (10, 10), 0), empty),
+            RotatedBoundingBox(((200, 200), (10, 10), 0), empty),
+            RotatedBoundingBox(((105, 200), (10, 10), 0), empty),
+        ]
+        tf = TouchFilter(boxes)
+        self.assertEqual([0, 2], tf.candidates(query).tolist())
+        self.assertEqual([2], tf.candidates(query, start=1).tolist())
+        self.assertEqual([], tf.candidates(query, start=3).tolist())
+
+        # Query without AABB must conservatively return all candidates from `start`.
+        query._aabb = None
+        self.assertEqual([0, 1, 2], tf.candidates(query).tolist())
+        self.assertEqual([1, 2], tf.candidates(query, start=1).tolist())

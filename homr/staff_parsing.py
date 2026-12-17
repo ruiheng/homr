@@ -150,9 +150,11 @@ def _calculate_region(staff: Staff, regions: StaffRegions) -> NDArray:
             regions.get_start_of_closest_staff_below(staff),
         ),
     )
-    if y_max <= y_min:
-        y_max = y_min + 1.0
-    return np.array([int(x_min), int(y_min), int(x_max), int(y_max)])
+    x_min_i = int(x_min)
+    y_min_i = int(y_min)
+    x_max_i = max(int(x_max), x_min_i + 1)
+    y_max_i = max(int(y_max), y_min_i + 1)
+    return np.array([x_min_i, y_min_i, x_max_i, y_max_i])
 
 
 def prepare_staff_image(
@@ -170,7 +172,10 @@ def prepare_staff_image(
     page_shape = staff_image.shape
     staff_image = cv2.resize(
         staff_image,
-        (int(staff_image.shape[1] * scaling_factor), int(staff_image.shape[0] * scaling_factor)),
+        (
+            max(1, int(staff_image.shape[1] * scaling_factor)),
+            max(1, int(staff_image.shape[0] * scaling_factor)),
+        ),
     )
     undo_scaling = undo_resize(page_shape, staff_image.shape)
     region = np.round(region * scaling_factor)
@@ -342,13 +347,13 @@ def _recognize_prepared_staff(
     page_to_input_image: PointMapping = identity,
     *,
     write_debug: bool = True,
-    encoded_contexts: dict[int, NDArray] | None = None,
+    encoded_contexts: dict[int, tuple[NDArray, NDArray]] | None = None,
 ) -> list[EncodedSymbol]:
     eprint("Running TrOmr inference on staff image", index)
     if encoded_contexts is not None:
         raw_syms, ctx = get_inference(config).predict_with_context(staff_image)
-        encoded_contexts[id(staff_image)] = ctx
-        result = filter_grandstaff_symbols(raw_syms, transformed_staff)
+        encoded_contexts[id(staff_image)] = (staff_image, ctx)
+        result = raw_syms
     else:
         result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
     result = _postprocess_staff_symbols(
@@ -364,7 +369,7 @@ def _recognize_prepared_batch(
     tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]],
     config: Config,
     page_to_input_image: PointMapping,
-    encoded_contexts: dict[int, NDArray],
+    encoded_contexts: dict[int, tuple[NDArray, NDArray]],
 ) -> list[tuple[tuple[int, int], int, list[EncodedSymbol], NDArray, Staff, PointMapping]]:
     """Run TrOMR inference across prepared staffs (parallel on CPU), then postprocess in order."""
     if not tasks:
@@ -391,10 +396,9 @@ def _recognize_prepared_batch(
     for (key, flat_idx, staff_image, transformed_staff, staff_to_page), (raw_syms, ctx) in zip(
         tasks, raw_outputs, strict=True
     ):
-        encoded_contexts[id(staff_image)] = ctx
-        filtered = filter_grandstaff_symbols(raw_syms, transformed_staff)
+        encoded_contexts[id(staff_image)] = (staff_image, ctx)
         processed = _postprocess_staff_symbols(
-            filtered, staff_image, transformed_staff, staff_to_page, page_to_input_image
+            raw_syms, staff_image, transformed_staff, staff_to_page, page_to_input_image
         )
         _write_staff_output_debug(debug, flat_idx, staff_image, processed)
         completed.append((key, flat_idx, processed, staff_image, transformed_staff, staff_to_page))
@@ -584,7 +588,7 @@ def parse_staffs(
     i = 0
     raw_results: dict[tuple[int, int], list[EncodedSymbol]] = {}
     prepared_base: dict[tuple[int, int], tuple[NDArray, Staff, PointMapping]] = {}
-    encoded_contexts: dict[int, NDArray] = {}
+    encoded_contexts: dict[int, tuple[NDArray, NDArray]] = {}
     regions = StaffRegions(staffs)
     initial_tasks: list[tuple[tuple[int, int], int, NDArray, Staff, PointMapping]] = []
     for staff_index, row in enumerate(staffs):
@@ -711,8 +715,10 @@ def parse_staffs(
 
         def _kv_trace(staff_img: NDArray) -> KvTraceSession:
             model = get_inference(config)
-            context = encoded_contexts.get(id(staff_img))
-            if context is None:
+            cached = encoded_contexts.get(id(staff_img))
+            if cached is not None and cached[0] is staff_img:
+                context = cached[1]
+            else:
                 context = model.encode_context(staff_img)
             bar_starts: dict[int, DecoderSnapshot] = {}
             syms, trace, snaps = model.decoder.generate_with_trace(

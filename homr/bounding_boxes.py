@@ -531,8 +531,9 @@ class TouchFilter:
     """
 
     def __init__(self, boxes: Sequence[AngledBoundingBox]):
-        self._has_aabb = all(box._aabb is not None for box in boxes)
-        if self._has_aabb and len(boxes) > 0:
+        self._n = len(boxes)
+        self._has_aabb = self._n > 0 and all(box._aabb is not None for box in boxes)
+        if self._has_aabb:
             aabbs = np.array([box._aabb for box in boxes], dtype=np.float64)
             self.x1 = aabbs[:, 0]
             self.y1 = aabbs[:, 1]
@@ -543,7 +544,11 @@ class TouchFilter:
             self.major_axes = np.array([max(box.box[1]) for box in boxes], dtype=np.float64)
 
     def candidates(self, box: AngledBoundingBox, start: int = 0) -> NDArray:
-        if self._has_aabb and box._aabb is not None and start < len(self.x1):
+        if start >= self._n:
+            return np.empty(0, dtype=np.intp)
+        if self._has_aabb:
+            if box._aabb is None:
+                return np.arange(start, self._n, dtype=np.intp)
             ax1, ay1, ax2, ay2 = box._aabb
             mask = (
                 (ax2 >= self.x1[start:])
@@ -552,11 +557,9 @@ class TouchFilter:
                 & (self.y2[start:] >= ay1)
             )
             return np.flatnonzero(mask) + start
-        if not self._has_aabb:
-            distances = np.hypot(*(self.centers[start:] - box.box[0]).T)
-            limit = self.major_axes[start:] + max(box.box[1]) + 1
-            return np.flatnonzero(distances <= limit) + start
-        return np.empty(0, dtype=np.intp)
+        distances = np.hypot(*(self.centers[start:] - box.box[0]).T)
+        limit = self.major_axes[start:] + max(box.box[1]) + 1
+        return np.flatnonzero(distances <= limit) + start
 
 
 def merge_overlaying_bounding_boxes(
