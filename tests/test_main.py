@@ -6,7 +6,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from homr.main import NoStaffDetectedError, get_all_image_files_in_folder, main
+from homr.main import (
+    NoStaffDetectedError,
+    _protocol_stdout,
+    get_all_image_files_in_folder,
+    main,
+)
 
 
 class TestGetAllImageFilesInFolder(unittest.TestCase):
@@ -247,3 +252,67 @@ class TestServeMode(unittest.TestCase):
             self.assertIn("python download noise", err_text)
             self.assertIn("native ort/cv2 noise", err_text)
             self.assertIn("python inference noise", err_text)
+
+    def test_serve_mode_reconfigures_non_utf8_stdin_for_unicode_paths(self) -> None:
+        seen_images: list[list[str]] = []
+
+        def fake_run_homr(
+            images: list[str],
+            _config: object,
+            _xml_args: object,
+            *,
+            merge: bool = True,
+        ) -> None:
+            _ = merge
+            seen_images.append(list(images))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_dir = os.path.join(tmp, "测试曲谱")
+            os.makedirs(cn_dir, exist_ok=True)
+            cn_img = os.path.join(cn_dir, "卡农.png")
+            with open(cn_img, "wb") as fh:
+                fh.write(b"png")
+
+            payload = (
+                json.dumps({"id": 9, "images": [cn_img], "perPage": True}, ensure_ascii=False)
+                + "\n"
+                + json.dumps({"cmd": "shutdown"})
+                + "\n"
+            ).encode("utf-8")
+            gbk_stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="gbk")
+            fake_out = io.StringIO()
+            with (
+                mock.patch("sys.argv", ["homr", "--no-title", "--serve"]),
+                mock.patch("sys.stdin", gbk_stdin),
+                mock.patch("sys.stdout", fake_out),
+                mock.patch("homr.main.download_weights"),
+                mock.patch("homr.main.run_homr", side_effect=fake_run_homr),
+            ):
+                main()
+
+            replies = [json.loads(line) for line in fake_out.getvalue().strip().splitlines()]
+            self.assertEqual(
+                replies,
+                [
+                    {"ready": True},
+                    {"id": 9, "ok": True, "exitCode": 0},
+                    {"ok": True, "shutdown": True},
+                ],
+            )
+            self.assertEqual(seen_images, [[cn_img]])
+
+    def test_protocol_stdout_handles_prematurely_closed_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "out.txt")
+            err_path = os.path.join(tmp, "err.txt")
+            with (
+                open(out_path, "w+", encoding="utf-8") as out_fh,
+                open(err_path, "w+", encoding="utf-8") as err_fh,
+                mock.patch("sys.stdout", out_fh),
+                mock.patch("sys.stderr", err_fh),
+            ):
+                with _protocol_stdout() as proto_out:
+                    proto_out.write('{"ready": true}\n')
+                    proto_out.close()
+            with open(out_path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"ready": true}\n')

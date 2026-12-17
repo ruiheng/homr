@@ -519,9 +519,24 @@ def run_homr(
         eprint(f"Saved the generated musicxml at {output_path}")
 
 
+def _configure_serve_stdio_utf8() -> None:
+    """Ensure --serve stdin/stderr speak UTF-8 even under non-UTF-8 Windows codepages."""
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 @contextmanager
 def _protocol_stdout() -> Iterator[TextIO]:
     """Isolate the JSONL protocol stream on original stdout from OS fd-1 noise."""
+    _configure_serve_stdio_utf8()
     orig_stdout = sys.stdout
     orig_stdout.flush()
     sys.stderr.flush()
@@ -552,20 +567,20 @@ def _protocol_stdout() -> Iterator[TextIO]:
     finally:
         try:
             sys.stdout.flush()
-        except OSError:
+        except (OSError, ValueError):
             pass
         if proto_out is not None:
             try:
                 proto_out.flush()
-            except OSError:
+            except (OSError, ValueError):
                 pass
             try:
                 os.dup2(proto_out.fileno(), out_fd)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             try:
                 proto_out.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
         else:
             try:
@@ -587,6 +602,7 @@ def serve_homr(
     proto_out: TextIO | None = None,
 ) -> None:
     """Long-lived JSONL worker loop keeping Python + ONNX sessions warm across jobs."""
+    _configure_serve_stdio_utf8()
     with ExitStack() as stack:
         out = proto_out if proto_out is not None else stack.enter_context(_protocol_stdout())
 
