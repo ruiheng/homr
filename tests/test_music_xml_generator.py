@@ -2404,3 +2404,98 @@ barline . . . . ."""
         assert rest_el is not None
         self.assertEqual(rest_el.get("measure"), "yes")
         self.assertEqual(int(s1_notes[0].findtext("duration") or "0"), 2 * div)
+
+    def test_leading_rest_padding_preserves_cross_barline_tie_semantics(self) -> None:
+        """Padded leading rests precede pitched notes so cross-barline ties stay exact."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature2/4 . . . . .
+note_4 C5 _ _ _ upper&note_2 C3 _ _ _ lower
+note_4 D5 _ _ slurStart upper
+barline . . . . .
+note_4 C3 _ _ _ lower
+note_4 D5 _ _ slurStart_slurStop upper&note_4 G2 _ _ _ lower
+barline . . . . .
+note_4 D5 _ _ slurStop upper&note_2 C3 _ _ _ lower
+note_4 E5 _ _ _ upper
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        measures = xml.findall("part/measure")
+        self.assertEqual(len(measures), 3)
+
+        m1_s1 = [n for n in measures[0].findall("note") if n.findtext("staff") == "1"]
+        m2_s1 = [n for n in measures[1].findall("note") if n.findtext("staff") == "1"]
+        m3_s1 = [n for n in measures[2].findall("note") if n.findtext("staff") == "1"]
+
+        # Bar 2 upper staff has [quarter rest, D5] with no <forward>
+        self.assertIsNone(measures[1].find("forward"))
+        self.assertEqual(len(m2_s1), 2)
+        self.assertIsNotNone(m2_s1[0].find("rest"))
+        self.assertEqual(m2_s1[1].findtext("pitch/step"), "D")
+
+        # Bar 1 D5 -> Bar 2 D5 is separated by Bar 2's leading rest: must NOT tie
+        self.assertEqual([t.get("type") for t in m1_s1[-1].findall("tie")], [])
+        # Bar 2 D5 -> Bar 3 D5 is genuinely adjacent across the barline: MUST tie
+        self.assertEqual([t.get("type") for t in m2_s1[1].findall("tie")], ["start"])
+        self.assertEqual([t.get("type") for t in m3_s1[0].findall("tie")], ["stop"])
+
+    def test_measure_chords_enforces_chronological_order_for_convert_ties(self) -> None:
+        """Out-of-order measure.items still yield chronological chords and accurate ties."""
+        part = m.Part("P1", has_two_staves=False, divisions=4)
+        m1 = m.Measure(
+            1,
+            [
+                m.Note(
+                    1,
+                    1,
+                    pitch=m.Pitch("C", "5"),
+                    duration=8,
+                    start=0,
+                    slurs=[m.Slur("start", 1)],
+                )
+            ],
+        )
+        m2_chord_top = m.Note(
+            1,
+            1,
+            pitch=m.Pitch("C", "5"),
+            duration=4,
+            start=4,
+            slurs=[m.Slur("stop", 1), m.Slur("start", 1)],
+        )
+        m2_chord_bot = m.Note(
+            1,
+            1,
+            pitch=m.Pitch("G", "4"),
+            is_chord=True,
+            duration=4,
+            start=4,
+        )
+        m2_grace = m.Note(1, 1, pitch=m.Pitch("B", "4"), is_grace=True, start=4)
+        m2_leading_rest = m.Note(1, 1, duration=4, start=0)
+        # Deliberately insert chord first, grace second, and start=0 rest last
+        m2 = m.Measure(2, [m2_chord_top, m2_chord_bot, m2_grace, m2_leading_rest])
+        m3 = m.Measure(
+            3,
+            [
+                m.Note(
+                    1,
+                    1,
+                    pitch=m.Pitch("C", "5"),
+                    duration=8,
+                    start=0,
+                    slurs=[m.Slur("stop", 1)],
+                )
+            ],
+        )
+        part.measures = [m1, m2, m3]
+
+        chords = m2.chords()
+        self.assertEqual(
+            [[(n.start, n.is_grace, n.is_rest) for n in c] for c in chords],
+            [[(0, False, True)], [(4, True, False)], [(4, False, False), (4, False, False)]],
+        )
+
+        convert_ties(part)
+        self.assertEqual(m1.notes()[0].ties, [])
+        self.assertEqual(m2_chord_top.ties, ["start"])
+        self.assertEqual(m3.notes()[0].ties, ["stop"])

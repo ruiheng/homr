@@ -141,3 +141,30 @@ class TestStaffRelations(unittest.TestCase):
             (extended[2].staffs[0].min_x, extended[2].staffs[0].max_x), (160.0, 1800.0)
         )
         self.assertEqual((extended[3].staffs[0].min_x, extended[3].staffs[0].max_x), (160.0, 900.0))
+
+    def test_extend_systems_by_ink_partitions_same_row_neighbors_without_overlap(self) -> None:
+        s_ref = make_staff(100, 1200, 100)
+        left_disjoint = make_staff(100, 600, 300)
+        right_disjoint = make_staff(700, 1200, 300)
+        left_overlap = make_staff(100, 620, 500)
+        right_overlap = make_staff(600, 1200, 500)
+
+        systems = [
+            MultiStaff([s_ref], []),
+            MultiStaff([left_disjoint, right_disjoint], []),
+            MultiStaff([left_overlap, right_overlap], []),
+        ]
+        ink = np.zeros((620, 1300), dtype=np.uint8)
+        ink[90:160, 100:1200] = 1
+        ink[290:360, 100:1200] = 1
+        ink[490:560, 100:1200] = 1
+
+        extended = extend_systems_by_ink(systems, ink)
+        ext_l, ext_r = sorted(extended[1].staffs, key=lambda s: s.min_x)
+        self.assertLessEqual(ext_l.max_x, 650.0)
+        self.assertGreaterEqual(ext_r.min_x, 650.0)
+        self.assertLessEqual(ext_l.max_x, ext_r.min_x)
+
+        ov_l, ov_r = sorted(extended[2].staffs, key=lambda s: s.min_x)
+        self.assertEqual(ov_l.max_x, 620.0)
+        self.assertEqual(ov_r.min_x, 600.0)

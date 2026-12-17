@@ -277,16 +277,19 @@ class PartBuilder:
         elif present == {1}:
             self.measure.items.append(self.measure_rest(2))
 
-    def _emit_binary_rests(self, staff: int, start: int, end: int) -> None:
+    def _emit_binary_rests(
+        self, staff: int, start: int, end: int, *, prepend: bool = False
+    ) -> None:
         gap = Fraction(end - start, self.division)
         pieces = _decompose_binary_rest(gap)
         if pieces is None:
             return
         cursor = start
         position = "upper" if staff == 1 else "lower"
+        rests: list[m.Note] = []
         for frac, note_type, dots in pieces:
             dur = max(1, int(frac * self.division))
-            self.measure.items.append(
+            rests.append(
                 m.Note(
                     staff=staff,
                     voice=get_xml_voice(staff, 0),
@@ -298,6 +301,14 @@ class PartBuilder:
                 )
             )
             cursor += dur
+        if prepend:
+            insert_at = next(
+                (i for i, item in enumerate(self.measure.items) if isinstance(item, m.Note)),
+                len(self.measure.items),
+            )
+            self.measure.items[insert_at:insert_at] = rests
+        else:
+            self.measure.items.extend(rests)
 
     def pad_short_staff_to_full_sibling(self) -> None:
         """Align a truncated staff to its exact-bar sibling in a two-staff measure.
@@ -341,7 +352,7 @@ class PartBuilder:
             return
         s1_start = min(n.start for n in s1_notes)
         if 0 < s1_start < full:
-            self._emit_binary_rests(1, 0, s1_start)
+            self._emit_binary_rests(1, 0, s1_start, prepend=True)
         s1_end = max(n.end for n in s1_notes)
         if 0 < s1_end < full:
             self._emit_binary_rests(1, s1_end, full)

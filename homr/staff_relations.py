@@ -530,10 +530,14 @@ def extend_systems_by_ink(systems: list[MultiStaff], ink: NDArray) -> list[Multi
             if other is staff:
                 continue
             if min(staff.max_y, other.max_y) > max(staff.min_y, other.min_y):
-                if other.max_x <= staff.min_x:
-                    left_limit = max(left_limit, other.max_x)
-                if other.min_x >= staff.max_x:
-                    right_limit = min(right_limit, other.min_x)
+                if other.min_x < staff.min_x:
+                    left_limit = max(
+                        left_limit, min(staff.min_x, (other.max_x + staff.min_x) / 2.0)
+                    )
+                if other.max_x > staff.max_x:
+                    right_limit = min(
+                        right_limit, max(staff.max_x, (staff.max_x + other.min_x) / 2.0)
+                    )
 
         grid = list(staff.grid)
         changed = False

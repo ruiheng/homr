@@ -178,13 +178,14 @@ class Measure:
         return any(isinstance(item, Note) for item in self.items)
 
     def chords(self) -> list[list[Note]]:
-        """The notes, a chord as one list."""
+        """The notes, a chord as one list, in chronological order."""
         result: list[list[Note]] = []
         for note in self.notes():
             if note.is_chord and result:
                 result[-1].append(note)
             else:
                 result.append([note])
+        result.sort(key=lambda chord: (chord[0].start, not chord[0].is_grace))
         return result
 
     def end(self) -> int:
