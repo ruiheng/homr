@@ -11,9 +11,11 @@ class StaffRegions:
 
     def get_start_of_closest_staff_above(self, staff: Staff) -> float:
         staffs_above = [
-            other.max_y
+            min(other.max_y, staff.min_y)
             for other in self.staffs
-            if other.min_y < staff.min_y and _overlaps_horizontally(staff, other)
+            if other.min_y < staff.min_y
+            and other.max_y <= staff.max_y
+            and _overlaps_horizontally(staff, other)
         ]
         if len(staffs_above) == 0:
             return 0
@@ -22,9 +24,11 @@ class StaffRegions:
 
     def get_start_of_closest_staff_below(self, staff: Staff) -> float:
         staffs_below = [
-            other.min_y
+            max(other.min_y, staff.max_y)
             for other in self.staffs
-            if other.max_y > staff.max_y and _overlaps_horizontally(staff, other)
+            if other.max_y > staff.max_y
+            and other.min_y >= staff.min_y
+            and _overlaps_horizontally(staff, other)
         ]
         if len(staffs_below) == 0:
             return 1e12  # should be larger than the height of every reasonable image

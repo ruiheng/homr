@@ -846,3 +846,73 @@ barline . . . . ."""
                 "note_8",
             ],
         )
+
+    def test_overfull_voice_three_against_two_restores_in_confirmed_meter(self) -> None:
+        """3-against-2 polyrhythm with chord-paired 2nd note restores in confirmed 4/4."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        clean_44 = "\n".join(["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"] * 4 + [BARLINE])
+        # Beat 1: 3 triplet eighths in upper paired against 2 straight eighths in lower,
+        # followed by half + quarter in upper and 6 eighths in lower (upper=9/8, lower=1).
+        bar_9_8 = "\n".join([
+            "note_8 G5 _ _ _ upper&note_8 E3 _ _ _ lower",
+            "note_8 E5 _ _ _ upper&note_8 B3 _ _ _ lower",
+            "note_8 G5 _ _ _ upper",
+            "note_2 D5 _ _ _ upper&note_8 E4 _ _ _ lower",
+            "note_8 G3 _ _ _ lower",
+            "note_8 B3 _ _ _ lower",
+            "note_8 E4 _ _ _ lower",
+            "note_4 C5 _ _ _ upper&note_8 G3 _ _ _ lower",
+            "note_8 B3 _ _ _ lower",
+            BARLINE,
+        ])
+        # Beat 1: straight note_8 + rest_8, beats 2-4: 9 triplet eighths (upper=11/8, lower=1).
+        bar_11_8 = "\n".join([
+            "note_8 C5 _ _ _ upper&note_8 E3 _ _ _ lower",
+            "rest_8 _ _ _ _ upper&note_8 B3 _ _ _ lower",
+            "note_8 D5 _ _ _ upper&note_8 E4 _ _ _ lower",
+            "note_8 E5 _ _ _ upper&note_8 G3 _ _ _ lower",
+            "note_8 F5 _ _ _ upper",
+            "note_8 G5 _ _ _ upper&note_8 B3 _ _ _ lower",
+            "note_8 A5 _ _ _ upper&note_8 E4 _ _ _ lower",
+            "note_8 B5 _ _ _ upper",
+            "note_8 C6 _ _ _ upper&note_8 G3 _ _ _ lower",
+            "note_8 B5 _ _ _ upper&note_8 B3 _ _ _ lower",
+            "note_8 A5 _ _ _ upper",
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_44, clean_44, bar_9_8, bar_11_8))
+        self.assertEqual(
+            _rhythms(res, "upper"),
+            ["note_4"] * 4
+            + ["note_12"] * 3
+            + ["note_2", "note_4"]
+            + ["note_8", "rest_8"]
+            + ["note_12"] * 9,
+        )
+        self.assertEqual(_rhythms(res, "lower"), ["note_4"] * 4 + ["note_8"] * 16)
+
+    def test_overfull_voice_single_group_blocked_by_page_gate(self) -> None:
+        """An isolated single 9/8 bar on a non-triplet 4/4 page must not convert."""
+        header_44 = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+keySignature_0 . . . . .
+timeSignature4/4 . . . . ."""
+        clean_44 = "\n".join(["note_4 C5 _ _ _ upper&note_4 C3 _ _ _ lower"] * 4 + [BARLINE])
+        bar_9_8 = "\n".join([
+            "note_8 G5 _ _ _ upper&note_8 E3 _ _ _ lower",
+            "note_8 E5 _ _ _ upper&note_8 B3 _ _ _ lower",
+            "note_8 G5 _ _ _ upper",
+            "note_2 D5 _ _ _ upper&note_8 E4 _ _ _ lower",
+            "note_8 G3 _ _ _ lower",
+            "note_8 B3 _ _ _ lower",
+            "note_8 E4 _ _ _ lower",
+            "note_4 C5 _ _ _ upper&note_8 G3 _ _ _ lower",
+            "note_8 B3 _ _ _ lower",
+            BARLINE,
+        ])
+        res = restore_unmarked_triplets(_voice(header_44, clean_44, clean_44, bar_9_8))
+        self.assertEqual(
+            _rhythms(res, "upper"),
+            ["note_4"] * 8 + ["note_8"] * 3 + ["note_2", "note_4"],
+        )

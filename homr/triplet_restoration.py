@@ -524,6 +524,134 @@ def _choose_uniform_triplets(
     return [frozenset(group) for gs in selected_groups.values() for group in gs]
 
 
+def _match_overfull_voice_triplets(
+    entries: list[tuple[str, bool, Fraction, list[int]]],
+    excess: Fraction,
+) -> list[frozenset[int]]:
+    """
+    Match unmarked triplets in a single overfull voice whose excess duration ``excess``
+    can be accounted for uniquely by beat-grid-aligned plain runs of length ``3k``.
+
+    Each entry is ``(plain_val, is_note_only, cur_dur, symbol_indices)``.
+    Tries plain ``(note|rest)`` runs first, then note-only runs (so a leading
+    straight ``note_8 + rest_8`` before 9 triplet eighths does not glue into an
+    11-chord run). Returns each 3-chord triplet group separately, or ``[]`` unless
+    strictly one plain note value matches.
+    """
+    target_plain_dur = excess * 3
+    matches: list[list[frozenset[int]]] = []
+
+    for val in ("4", "8", "16", "32", "64"):
+        unit = Fraction(1, int(val))
+        need = target_plain_dur / unit
+        if need.denominator != 1 or int(need) < 3 or int(need) % 3 != 0:
+            continue
+        need_int = int(need)
+        beat_unit = unit * 2
+
+        chosen_runs: list[tuple[int, int]] | None = None
+        for note_only in (False, True):
+            runs: list[tuple[int, int]] = []
+            i = 0
+            while i < len(entries):
+                e_val, e_note, _, _ = entries[i]
+                if e_val != val or (note_only and not e_note):
+                    i += 1
+                    continue
+                j = i
+                while (
+                    j < len(entries) and entries[j][0] == val and (not note_only or entries[j][1])
+                ):
+                    j += 1
+                length = j - i
+                if length >= 3 and length % 3 == 0 and any(entries[k][1] for k in range(i, j)):
+                    runs.append((i, j))
+                i = j
+            if sum(j - i for i, j in runs) != need_int:
+                continue
+            selected = {k for i, j in runs for k in range(i, j)}
+            run_starts = {i for i, _ in runs}
+            clock = Fraction(0)
+            aligned = True
+            for k, (_, _, dur, _) in enumerate(entries):
+                if k in run_starts and (clock / beat_unit).denominator != 1:
+                    aligned = False
+                    break
+                clock += dur * Fraction(2, 3) if k in selected else dur
+            if aligned:
+                chosen_runs = runs
+                break
+
+        if chosen_runs is not None:
+            groups = [
+                frozenset(idx for _, _, _, idxs in entries[k : k + 3] for idx in idxs)
+                for i, j in chosen_runs
+                for k in range(i, j, 3)
+            ]
+            matches.append(groups)
+
+    return matches[0] if len(matches) == 1 else []
+
+
+def _choose_overfull_voice_triplets(
+    measure: Measure,
+    symbols: list[EncodedSymbol],
+    existing: frozenset[int],
+    expected: Fraction | None,
+    confirmed: bool,
+) -> list[frozenset[int]]:
+    """
+    Restore unmarked triplets in an overfull voice inside a confirmed meter segment,
+    covering 3-against-2 polyrhythms and mixed straight+triplet bars where TrOMR's
+    chord pairing causes ``_choose_triplets`` to see phantom breaks.
+
+    Requires either a local peer voice already at exact ``expected`` or every voice
+    in the measure to be at least ``expected`` with all overfull voices uniquely
+    resolved to exact ``expected``.
+    """
+    if expected is None or not confirmed or not measure:
+        return []
+    if _get_length(measure) > _MAX_MEASURE_LENGTH:
+        return []
+    durs = _voice_durations(measure, existing)
+    if not durs:
+        return []
+    overfull = [v for v, d in sorted(durs.items()) if d > expected]
+    if not overfull:
+        return []
+    has_peer_at_expected = any(d == expected for d in durs.values())
+    all_at_least_expected = all(d >= expected for d in durs.values())
+    if not has_peer_at_expected and not all_at_least_expected:
+        return []
+
+    resolved: list[frozenset[int]] = []
+    for voice in overfull:
+        entries: list[tuple[str, bool, Fraction, list[int]]] = []
+        for chord in measure:
+            v_items = [(dur, idx) for v, dur, idx in chord if v == voice and dur > 0]
+            if not v_items:
+                continue
+            idxs = [idx for _, idx in v_items]
+            played = min(dur * Fraction(2, 3) if idx in existing else dur for dur, idx in v_items)
+            if any(idx in existing for idx in idxs):
+                entries.append(("", False, played, idxs))
+                continue
+            plain_matches = [_PLAIN.match(symbols[idx].rhythm) for idx in idxs]
+            vals = {m[2] for m in plain_matches if m is not None}
+            val = vals.pop() if all(plain_matches) and len(vals) == 1 else ""
+            is_note_only = all(symbols[idx].rhythm.startswith("note") for idx in idxs)
+            entries.append((val, is_note_only, played, idxs))
+
+        groups = _match_overfull_voice_triplets(entries, durs[voice] - expected)
+        if not groups:
+            if not has_peer_at_expected:
+                return []
+            continue
+        resolved.extend(groups)
+
+    return resolved
+
+
 def _confirmed_expected_flags(
     symbols: list[EncodedSymbol],
     measures: list[Measure],
@@ -855,6 +983,8 @@ def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbo
         picked = _choose_triplets(measure, symbols, exp)
         existing = frozenset().union(*picked) if picked else frozenset()
         extra = _choose_uniform_triplets(measure, symbols, existing, exp, is_conf)
+        if not extra:
+            extra = _choose_overfull_voice_triplets(measure, symbols, existing, exp, is_conf)
         picked_per_measure.append(picked)
         uniform_per_measure.append(extra)
     # Uniform-triplet bundles are proved break-free only with their measure's `picked`

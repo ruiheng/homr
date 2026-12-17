@@ -60,12 +60,12 @@ def get_tr_omr_canvas_size(
     if height / width > tr_omr_ratio:
         # The height is the limiting factor.
         new_shape = [
-            int(width / height * tr_omr_max_height_with_margin),
-            tr_omr_max_height_with_margin,
+            max(1, int(width / height * tr_omr_max_height_with_margin)),
+            max(1, tr_omr_max_height_with_margin),
         ]
     else:
         # The width is the limiting factor.
-        new_shape = [tr_omr_max_width, int(height / width * tr_omr_max_width)]
+        new_shape = [max(1, tr_omr_max_width), max(1, int(height / width * tr_omr_max_width))]
     return np.array(new_shape)
 
 
@@ -132,16 +132,26 @@ def remove_black_contours_at_edges_of_image(gray: NDArray, unit_size: float) -> 
 
 
 def _calculate_region(staff: Staff, regions: StaffRegions) -> NDArray:
-    x_min = staff.min_x - 2 * staff.average_unit_size
-    x_max = staff.max_x + 2 * staff.average_unit_size
-    y_min = max(
-        staff.min_y - 4 * staff.average_unit_size,
-        regions.get_start_of_closest_staff_above(staff),
+    pad_x = max(1.0, 2 * staff.average_unit_size)
+    pad_y = max(1.0, 4 * staff.average_unit_size)
+    x_min = staff.min_x - pad_x
+    x_max = max(staff.max_x + pad_x, x_min + 1.0)
+    y_min = min(
+        staff.min_y,
+        max(
+            staff.min_y - pad_y,
+            regions.get_start_of_closest_staff_above(staff),
+        ),
     )
-    y_max = min(
-        staff.max_y + 4 * staff.average_unit_size,
-        regions.get_start_of_closest_staff_below(staff),
+    y_max = max(
+        staff.max_y,
+        min(
+            staff.max_y + pad_y,
+            regions.get_start_of_closest_staff_below(staff),
+        ),
     )
+    if y_max <= y_min:
+        y_max = y_min + 1.0
     return np.array([int(x_min), int(y_min), int(x_max), int(y_max)])
 
 
