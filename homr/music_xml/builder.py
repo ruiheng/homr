@@ -277,8 +277,37 @@ class PartBuilder:
         elif present == {1}:
             self.measure.items.append(self.measure_rest(2))
 
+    def _emit_binary_rests(self, staff: int, start: int, end: int) -> None:
+        gap = Fraction(end - start, self.division)
+        pieces = _decompose_binary_rest(gap)
+        if pieces is None:
+            return
+        cursor = start
+        position = "upper" if staff == 1 else "lower"
+        for frac, note_type, dots in pieces:
+            dur = max(1, int(frac * self.division))
+            self.measure.items.append(
+                m.Note(
+                    staff=staff,
+                    voice=get_xml_voice(staff, 0),
+                    duration=dur,
+                    type=note_type,
+                    dots=dots,
+                    position=position,
+                    start=cursor,
+                )
+            )
+            cursor += dur
+
     def pad_short_staff_to_full_sibling(self) -> None:
-        """Pad a truncated upper staff with trailing rests when staff 2 fills the exact bar."""
+        """Align a truncated staff to its exact-bar sibling in a two-staff measure.
+
+        - If either staff contains only rests that do not span `[0, full]` (e.g., a
+          leading `<forward>` gap or a dropped trailing rest) while the sibling fills
+          the exact bar, normalize the silent staff into a canonical whole-measure rest.
+        - Otherwise, when staff 2 fills the exact bar and staff 1 has pitched notes
+          leaving an un-notated leading or trailing gap, pad that gap with explicit rests.
+        """
         if not self.part.has_two_staves or self.measure.is_rest_filler or self.division <= 0:
             return
         notes = [n for n in self.measure.notes() if not n.is_grace]
@@ -287,32 +316,35 @@ class PartBuilder:
         full = self.divisions(self.nominator)
         if full <= 0:
             return
+
+        # 1. Symmetric pure-rest staff normalization when sibling fills the exact bar.
+        for target_staff, sibling_staff in ((1, 2), (2, 1)):
+            sib_end = max(
+                (n.end for n in notes if n.staff == sibling_staff and not n.is_measure_rest),
+                default=0,
+            )
+            if sib_end != full:
+                continue
+            tgt_notes = [n for n in notes if n.staff == target_staff and not n.is_measure_rest]
+            if not tgt_notes or not all(n.is_rest for n in tgt_notes):
+                continue
+            if min(n.start for n in tgt_notes) > 0 or max(n.end for n in tgt_notes) < full:
+                drop_ids = {id(n) for n in tgt_notes}
+                self.measure.items = [it for it in self.measure.items if id(it) not in drop_ids]
+                self.measure.items.append(self.measure_rest(target_staff))
+                notes = [n for n in self.measure.notes() if not n.is_grace]
+
+        # 2. Pad leading/trailing gaps on a pitched upper staff when staff 2 fills the bar.
         s2_end = max((n.end for n in notes if n.staff == 2 and not n.is_measure_rest), default=0)
         s1_notes = [n for n in notes if n.staff == 1 and not n.is_measure_rest]
         if s2_end != full or not s1_notes:
             return
+        s1_start = min(n.start for n in s1_notes)
+        if 0 < s1_start < full:
+            self._emit_binary_rests(1, 0, s1_start)
         s1_end = max(n.end for n in s1_notes)
-        if s1_end <= 0 or s1_end >= full:
-            return
-        gap = Fraction(full - s1_end, self.division)
-        pieces = _decompose_binary_rest(gap)
-        if pieces is None:
-            return
-        cursor = s1_end
-        for frac, note_type, dots in pieces:
-            dur = max(1, int(frac * self.division))
-            self.measure.items.append(
-                m.Note(
-                    staff=1,
-                    voice=get_xml_voice(1, 0),
-                    duration=dur,
-                    type=note_type,
-                    dots=dots,
-                    position="upper",
-                    start=cursor,
-                )
-            )
-            cursor += dur
+        if 0 < s1_end < full:
+            self._emit_binary_rests(1, s1_end, full)
 
     def mark_whole_measure_rests(self) -> None:
         """A whole rest alone in its staff fills the measure in any meter, e.g. 9/8.

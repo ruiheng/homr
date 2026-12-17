@@ -10,6 +10,7 @@ import os
 import cv2
 import numpy as np
 
+from homr import constants
 from homr.model import InputPredictions, MultiStaff, Staff, StaffPoint
 from homr.type_definitions import NDArray
 
@@ -188,25 +189,8 @@ def _select_grand_staffs(pairs: list[tuple[int, int]], probabilities: NDArray) -
 
 
 def _merge_grand_staff(upper: Staff, lower: Staff) -> Staff:
-    """
-    Staff.merge keeps the x positions which both grids have, as without the model. If
-    they have none, the lower staff is resampled to the grid of the upper one.
-    """
-    common = {round(p.x) for p in upper.grid} & {round(p.x) for p in lower.grid}
-    if len(common) >= 2:  # noqa: PLR2004
-        return upper.merge(lower)
-    points = [p for p in upper.grid if lower.min_x <= p.x <= lower.max_x]
-    if len(points) == 0:
-        return upper
-    x = np.array([p.x for p in points])
-    lines = np.array([_line_at(lower, line, x) for line in range(len(lower.grid[0].y))])
-    resampled = Staff(
-        [StaffPoint(p.x, [float(y) for y in lines[:, k]], p.angle) for k, p in enumerate(points)]
-    )
-    resampled.symbols = lower.symbols
-    cut = Staff(points)
-    cut.symbols = upper.symbols
-    return cut.merge(resampled)
+    """Merge upper and lower staffs into a grand staff across their full x union."""
+    return upper.merge(lower)
 
 
 def group_staffs(
@@ -432,3 +416,176 @@ def join_staff_pieces(
             staff = join_pieces(staff, staffs[j])
         result.append(staff)
     return sorted(result, key=lambda staff: staff.min_y)
+
+
+_EXTEND_STEP_PX = 10
+_MAX_EXTEND_SLOPE = 0.04
+
+
+def _line_unit(staff: Staff) -> float:
+    """Inter-line spacing of a single 5-line stave (safe for both single and grand staffs)."""
+    n_lines = constants.number_of_lines_on_a_staff
+    return float(np.median([np.mean(np.diff(p.y[:n_lines])) for p in staff.grid]))
+
+
+def _end_slope(staff: Staff, side: str, line_unit: float) -> float:
+    """Gentle linear slope near the left or right end of a staff, clamped to avoid drift."""
+    if len(staff.grid) < 5:  # noqa: PLR2004
+        return 0.0
+    xs = np.array([p.x for p in staff.grid], dtype=float)
+    ys = np.array([(p.y[0] + p.y[-1]) / 2.0 for p in staff.grid], dtype=float)
+    reach = 20.0 * line_unit
+    near = xs <= xs[0] + reach if side == "left" else xs >= xs[-1] - reach
+    if int(near.sum()) < 2:  # noqa: PLR2004
+        return 0.0
+    slope = float(np.polyfit(xs[near], ys[near], 1)[0])
+    return max(-_MAX_EXTEND_SLOPE, min(_MAX_EXTEND_SLOPE, slope))
+
+
+def _column_has_staff_ink(ink: NDArray, x: int, ys: list[float], line_unit: float) -> bool:
+    """True if column `x` carries staff/symbol ink inside any 5-line band of `ys`."""
+    h, w = ink.shape[:2]
+    if x < 0 or x >= w:
+        return False
+    n_lines = constants.number_of_lines_on_a_staff
+    pad = line_unit
+    for start in range(0, len(ys), n_lines):
+        band = ys[start : start + n_lines]
+        y0 = max(0, int(round(band[0] - pad)))
+        y1 = min(h, int(round(band[-1] + pad)) + 1)
+        if y1 > y0 and bool(ink[y0:y1, x].any()):
+            return True
+    return False
+
+
+def _scan_ink_extent(
+    staff: Staff,
+    ink: NDArray,
+    side: str,
+    limit_x: float,
+    line_unit: float,
+    slope: float,
+) -> float | None:
+    """Scan outward from a staff end into `[limit_x]` while continuous musical ink exists."""
+    anchor = staff.grid[0] if side == "left" else staff.grid[-1]
+    start_x = int(round(anchor.x))
+    end_x = int(round(limit_x))
+    step = -1 if side == "left" else 1
+    if (side == "left" and end_x >= start_x) or (side == "right" and end_x <= start_x):
+        return None
+    max_gap = max(20, int(round(2.5 * line_unit)))
+    empty_run = 0
+    ink_cols = 0
+    total_cols = 0
+    last_ink_x: int | None = None
+    last_ink_cols = 0
+    last_total_cols = 0
+    for x in range(start_x + step, end_x + step, step):
+        dy = slope * (x - anchor.x)
+        shifted = [y + dy for y in anchor.y]
+        total_cols += 1
+        if _column_has_staff_ink(ink, x, shifted, line_unit):
+            empty_run = 0
+            ink_cols += 1
+            last_ink_x = x
+            last_ink_cols = ink_cols
+            last_total_cols = total_cols
+        else:
+            empty_run += 1
+            if empty_run > max_gap:
+                break
+    if last_ink_x is None:
+        return None
+    extension = abs(last_ink_x - start_x)
+    if extension < 2.0 * line_unit or last_total_cols <= 0:
+        return None
+    if last_ink_cols / last_total_cols < 0.5:  # noqa: PLR2004
+        return None
+    return float(last_ink_x)
+
+
+def extend_systems_by_ink(systems: list[MultiStaff], ink: NDArray) -> list[MultiStaff]:
+    """Extend truncated staffs horizontally to the page column when continuous ink continues.
+
+    Recovers staffs where dense notation cut off both staves' line tracking on the same end,
+    while never extending indented openings or genuinely short final systems into whitespace.
+    """
+    all_staffs = [s for ms in systems for s in ms.staffs]
+    if len(all_staffs) < 2:  # noqa: PLR2004
+        return systems
+    extents = [(s.min_x, s.max_x) for s in all_staffs]
+    longest = max(right - left for left, right in extents)
+    long_extents = [(left, right) for left, right in extents if right - left >= 0.75 * longest]
+    col_left = float(np.median([left for left, _ in long_extents]))
+    col_right = float(np.median([right for _, right in long_extents]))
+    h = ink.shape[0]
+
+    def extend_one(staff: Staff) -> Staff:
+        line_unit = _line_unit(staff)
+        if line_unit <= 0:
+            return staff
+        left_limit = col_left
+        right_limit = col_right
+        for other in all_staffs:
+            if other is staff:
+                continue
+            if min(staff.max_y, other.max_y) > max(staff.min_y, other.min_y):
+                if other.max_x <= staff.min_x:
+                    left_limit = max(left_limit, other.max_x)
+                if other.min_x >= staff.max_x:
+                    right_limit = min(right_limit, other.min_x)
+
+        grid = list(staff.grid)
+        changed = False
+        if staff.min_x > left_limit + 2.0 * line_unit:
+            slope = _end_slope(staff, "left", line_unit)
+            target_x = _scan_ink_extent(staff, ink, "left", left_limit, line_unit, slope)
+            if target_x is not None:
+                anchor = grid[0]
+                xs = list(np.arange(target_x, anchor.x, _EXTEND_STEP_PX))
+                if not xs or xs[0] > target_x:
+                    xs.insert(0, target_x)
+                prefix = []
+                for x in xs:
+                    dy = slope * (x - anchor.x)
+                    ys = [y + dy for y in anchor.y]
+                    if ys[0] >= 0 and ys[-1] < h:
+                        prefix.append(StaffPoint(float(x), ys, anchor.angle))
+                if prefix:
+                    grid = [*prefix, *grid]
+                    changed = True
+
+        if staff.max_x < right_limit - 2.0 * line_unit:
+            slope = _end_slope(staff, "right", line_unit)
+            target_x = _scan_ink_extent(staff, ink, "right", right_limit, line_unit, slope)
+            if target_x is not None:
+                anchor = grid[-1]
+                xs = list(np.arange(anchor.x + _EXTEND_STEP_PX, target_x, _EXTEND_STEP_PX))
+                if not xs or xs[-1] < target_x:
+                    xs.append(target_x)
+                suffix = []
+                for x in xs:
+                    dy = slope * (x - anchor.x)
+                    ys = [y + dy for y in anchor.y]
+                    if ys[0] >= 0 and ys[-1] < h:
+                        suffix.append(StaffPoint(float(x), ys, anchor.angle))
+                if suffix:
+                    grid = [*grid, *suffix]
+                    changed = True
+
+        if not changed:
+            return staff
+        extended = Staff(grid)
+        extended.symbols = list(staff.symbols)
+        extended.is_grandstaff = staff.is_grandstaff
+        return extended
+
+    return [
+        MultiStaff(
+            [extend_one(s) for s in ms.staffs],
+            ms.connections,
+            certain=ms.certain,
+            separate_after=ms.separate_after,
+        )
+        for ms in systems
+    ]

@@ -2357,3 +2357,50 @@ barline . . . . ."""
         # Barline inside the tail prevents triggering
         with_bar = stuck[:18] + [EncodedSymbol("barline")] + stuck[:18]
         self.assertIsNone(_trim_degenerate_tail(prefix + with_bar))
+
+    def test_reconcile_time_signature_keeps_explicit_4_4_against_odd_7_8_and_voice_support(
+        self,
+    ) -> None:
+        """Explicit 4/4 must not be downgraded to 7/8 when a melody voice matches 4/4."""
+        bar_7_8_with_4_4_melody = """note_2 E5 _ _ _ upper_1&rest_4 _ _ _ _ upper_2&note_8 A2 _ _ _ lower
+rest_8 _ _ _ _ lower
+note_16 C5 _ _ _ upper_2&note_16 C4 _ _ _ lower
+note_16 A4 _ _ _ upper_2&note_16 A3 _ _ _ lower
+note_16 E4 _ _ _ upper_2&note_16 E3 _ _ _ lower
+note_2 E5 _ _ _ upper_1&rest_4 _ _ _ _ upper_2&note_8 A2 _ _ _ lower
+rest_8 _ _ _ _ lower
+note_16 C5 _ _ _ upper_2&note_16 C4 _ _ _ lower
+note_16 A4 _ _ _ upper_2&note_16 A3 _ _ _ lower
+note_16 E4 _ _ _ upper_2&note_16 E3 _ _ _ lower
+barline . . . . ."""
+        score = "\n".join([
+            "clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower",
+            "timeSignature4/4 . . . . .",
+            *[bar_7_8_with_4_4_melody] * 6,
+        ])
+        tokens = read_token_lines(score.splitlines())
+        reconciled = reconcile_time_signature_tokens(tokens)
+        ts_rhythms = [s.rhythm for s in reconciled if s.rhythm.startswith("timeSignature")]
+        self.assertEqual(ts_rhythms, ["timeSignature4/4"])
+
+    def test_pure_rest_staff_with_leading_forward_normalizes_to_measure_rest(self) -> None:
+        """A silent staff starting after a leading forward gap becomes a full measure rest."""
+        score = """clef_G2 _ _ _ _ upper&clef_F4 _ _ _ _ lower
+timeSignature2/4 . . . . .
+note_8 C3 _ _ _ lower
+note_8 D3 _ _ _ lower
+rest_4 _ _ _ _ upper&note_8 E3 _ _ _ lower
+note_8 F3 _ _ _ lower
+barline . . . . ."""
+        xml = generate_xml(XmlGeneratorArguments(), [read_token_lines(score.splitlines())], "")
+        measure = xml.find("part/measure")
+        assert measure is not None
+        div = int(measure.findtext("attributes/divisions") or "1")
+        # Upper staff (voice 1) must have no <forward> and emit a full 2/4 measure rest
+        self.assertIsNone(measure.find("forward"))
+        s1_notes = [n for n in measure.findall("note") if n.findtext("staff") == "1"]
+        self.assertEqual(len(s1_notes), 1)
+        rest_el = s1_notes[0].find("rest")
+        assert rest_el is not None
+        self.assertEqual(rest_el.get("measure"), "yes")
+        self.assertEqual(int(s1_notes[0].findtext("duration") or "0"), 2 * div)

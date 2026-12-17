@@ -131,15 +131,27 @@ def _measure_consensus_length(measure: list[SymbolChord]) -> Fraction:
     return _consensus_duration(_pure_position_durations(measure).values())
 
 
+_STANDARD_METER_LENGTHS = frozenset({
+    Fraction(1, 4),
+    Fraction(3, 8),
+    Fraction(1, 2),
+    Fraction(3, 4),
+    Fraction(1, 1),
+    Fraction(9, 8),
+    Fraction(3, 2),
+})
+
+
 def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     """Downgrade an explicit OCR time signature when the segment's measures contradict it.
 
     OCR occasionally misreads stylized digits (e.g. reading 3/4 as 5/4) and writes an
     explicit numerator that forces wrong bar targets and page-to-page inheritance.
-    When at least 3 full measures in a segment exist, >= 75% agree on one standard bar
-    length different from the explicit time signature, and < 15% match the explicit
-    signature, strip the contradictory numerator so the length-based estimator recovers
-    the true meter (while never altering equal-length equivalents such as 3/4 vs 6/8).
+    When at least 3 full measures in a segment exist, >= 75% agree on one standard regular
+    bar length different from the explicit time signature, and < 15% of measures contain
+    any voice matching the explicit signature, strip the contradictory numerator so the
+    length-based estimator recovers the true meter (while never altering equal-length
+    equivalents such as 3/4 vs 6/8 or downgrading into odd-eighth meters like 7/8).
     """
     if not any(s.rhythm.startswith("timeSignature") for s in symbols):
         return symbols
@@ -147,10 +159,11 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
     measures = _split_measures(groups)
     segs = segment_measures_by_time_signature([[g.symbols for g in m] for m in measures])
     # Collect segments keyed by their leading explicit timeSignature symbol(s).
-    segments: list[tuple[list[EncodedSymbol], Fraction, list[Fraction]]] = []
+    MeasureEntry = tuple[Fraction, frozenset[Fraction]]
+    segments: list[tuple[list[EncodedSymbol], Fraction, list[MeasureEntry]]] = []
     cur_ts: list[EncodedSymbol] = []
     cur_exp: Fraction | None = None
-    cur_lens: list[Fraction] = []
+    cur_lens: list[MeasureEntry] = []
     cur_seg_id: int | None = None
 
     def flush() -> None:
@@ -174,29 +187,25 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
                 cur_exp = seg.explicit_length
                 cur_lens = []
             cur_seg_id = seg.segment_id
-        length_val = _measure_consensus_length(measure)
+        raw_voice_durs = [d for d in _pure_position_durations(measure).values() if d > 0]
+        length_val = _consensus_duration(raw_voice_durs)
         if length_val > 0:
-            cur_lens.append(length_val)
+            cur_lens.append((length_val, frozenset(raw_voice_durs)))
     flush()
 
     downgrade: dict[int, str] = {}
-    for ts_syms, exp, lens in segments:
-        sample = lens[1:-1] if len(lens) >= 5 else lens
+    for ts_syms, exp, entries in segments:
+        sample = entries[1:-1] if len(entries) >= 5 else entries
         if len(sample) < 3:
             continue
-        counts = Counter(sample)
+        counts = Counter(length_val for length_val, _ in sample)
         mode_len, mode_count = counts.most_common(1)[0]
-        if (
-            mode_len == exp
-            or mode_len.denominator > 8
-            or mode_len < Fraction(1, 4)
-            or mode_len > Fraction(3, 2)
-        ):
+        if mode_len == exp or mode_len not in _STANDARD_METER_LENGTHS:
             continue
         if mode_count < 3 or mode_count * 4 < len(sample) * 3:
             continue
-        exp_count = counts.get(exp, 0)
-        if exp_count * 20 >= len(sample) * 3:  # >= 15%
+        exp_supported = sum(1 for _, voice_durs in sample if exp in voice_durs)
+        if exp_supported * 20 >= len(sample) * 3:  # >= 15%
             continue
         for sym in ts_syms:
             if explicit_time_signature_length(sym.rhythm) is None:

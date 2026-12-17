@@ -352,7 +352,9 @@ def group_staffs(predictions: InputPredictions, staffs: list[Staff]) -> list[Mul
         )
         best = staff_relations.CLASSES[int(p.argmax())]
         eprint(f"Staffs {i} and {j} (from the top): {best} ({scores})")
-    return staff_relations.group_staffs(staffs, pairs, probabilities)
+    systems = staff_relations.group_staffs(staffs, pairs, probabilities)
+    ink = (predictions.staff > 0) | (predictions.symbols > 0)
+    return staff_relations.extend_systems_by_ink(systems, ink)
 
 
 def detect_staffs_in_image(

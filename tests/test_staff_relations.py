@@ -2,11 +2,12 @@ import unittest
 
 import numpy as np
 
-from homr.model import InputPredictions, Staff, StaffPoint
+from homr.model import InputPredictions, MultiStaff, Staff, StaffPoint
 from homr.staff_relations import (
     channels,
     crop_height,
     crop_width,
+    extend_systems_by_ink,
     group_staffs,
     horizontal_pairs,
     join_staff_pieces,
@@ -95,3 +96,48 @@ class TestStaffRelations(unittest.TestCase):
         self.assertEqual([(s.min_x, s.max_x) for s in joined], [(0, 600), (0, 600)])
         kept = join_staff_pieces(staffs, pairs, np.array([[0.9, 0.1]]))
         self.assertEqual(len(kept), 3)
+
+    def test_grand_staff_merge_preserves_full_union_and_tracks_sibling_curvature(self) -> None:
+        # Upper spans full tilted width 100..1800; lower broke early to a short sliver 1500..1800
+        upper = Staff([
+            StaffPoint(float(x), [100.0 + 0.02 * (x - 100) + 10 * i for i in range(5)], 0.02)
+            for x in range(100, 1801, 10)
+        ])
+        lower = Staff([
+            StaffPoint(float(x), [260.0 + 0.02 * (x - 100) + 10 * i for i in range(5)], 0.02)
+            for x in range(1500, 1801, 10)
+        ])
+        merged = upper.merge(lower)
+        self.assertTrue(merged.is_grandstaff)
+        self.assertEqual(merged.min_x, 100.0)
+        self.assertEqual(merged.max_x, 1800.0)
+        # Extrapolated lower staff at x=100 tracks the upper staff's 0.02 tilt exactly
+        self.assertAlmostEqual(merged.grid[0].y[5], 260.0, delta=0.5)
+        self.assertAlmostEqual(merged.grid[-1].y[5], 260.0 + 0.02 * 1700, delta=0.5)
+
+    def test_extend_systems_by_ink_recovers_truncated_staff_without_touching_indents_or_codas(
+        self,
+    ) -> None:
+        s0 = make_staff(240, 1800, 100).merge(make_staff(240, 1800, 220))  # indented first system
+        s1 = make_staff(160, 1400, 400).merge(make_staff(160, 1400, 520))  # truncated right end
+        s2 = make_staff(160, 1800, 700).merge(make_staff(160, 1800, 820))  # full middle system
+        s3 = make_staff(160, 900, 1000).merge(make_staff(160, 900, 1120))  # genuinely short ending
+
+        systems = [MultiStaff([s], []) for s in (s0, s1, s2, s3)]
+        ink = np.zeros((1300, 1920), dtype=np.uint8)
+        # Paint real ink for each printed system (s0 indented, s1 full 160..1800, s3 ends at 900)
+        ink[100:260, 240:1800] = 1
+        ink[400:560, 160:1800] = 1
+        ink[700:860, 160:1800] = 1
+        ink[1000:1160, 160:900] = 1
+
+        extended = extend_systems_by_ink(systems, ink)
+        self.assertEqual(
+            (extended[0].staffs[0].min_x, extended[0].staffs[0].max_x), (240.0, 1800.0)
+        )
+        self.assertEqual(extended[1].staffs[0].min_x, 160.0)
+        self.assertGreaterEqual(extended[1].staffs[0].max_x, 1790.0)
+        self.assertEqual(
+            (extended[2].staffs[0].min_x, extended[2].staffs[0].max_x), (160.0, 1800.0)
+        )
+        self.assertEqual((extended[3].staffs[0].min_x, extended[3].staffs[0].max_x), (160.0, 900.0))
