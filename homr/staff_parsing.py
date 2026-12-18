@@ -9,9 +9,13 @@ import numpy as np
 
 from homr import constants
 from homr.debug import Debug
-from homr.image_utils import crop_image_and_return_new_top
+from homr.image_utils import crop_image_padded
 from homr.model import MultiStaff, Staff
-from homr.music_xml.tokens import TimeSignature, reconcile_time_signature_tokens
+from homr.music_xml.tokens import (
+    TimeSignature,
+    reconcile_time_signature_tokens,
+    time_signature_length,
+)
 from homr.number_recognition import read_numbers
 from homr.point_mapping import PointMapping, chain, identity, undo_crop, undo_resize
 from homr.simple_logging import eprint
@@ -186,14 +190,14 @@ def prepare_staff_image(
     region = np.round(region * scaling_factor)
     eprint("Dewarping staff", index)
     region_step1 = np.array(region) + np.array([-10, -50, 10, 50])
-    staff_image, top_left = crop_image_and_return_new_top(staff_image, *region_step1)
+    staff_image, top_left = crop_image_padded(staff_image, *region_step1)
     undo_crop1 = undo_crop(*top_left)
     region_step2 = np.array(region) - np.array([*top_left, *top_left])
     top_left = top_left / scaling_factor
     staff = _dewarp_staff(staff, None, top_left, scaling_factor)
     dewarp = dewarp_staff_image(staff_image, staff, index, debug)
     staff_image = dewarp.dewarp(staff_image)
-    staff_image, top_left = crop_image_and_return_new_top(staff_image, *region_step2)
+    staff_image, top_left = crop_image_padded(staff_image, *region_step2)
     undo_crop2 = undo_crop(*top_left)
 
     eprint("Dewarping staff", index, "done")
@@ -609,9 +613,17 @@ def _measure_rests_like(
     return result
 
 
-def _clean_up_voice(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
+def _clean_up_voice(
+    symbols: list[EncodedSymbol],
+    *,
+    inherited_time: TimeSignature | None = None,
+) -> list[EncodedSymbol]:
+    initial_length = time_signature_length(inherited_time)
     return restore_unmarked_triplets(
-        reconcile_time_signature_tokens(remove_duplicated_symbols(symbols))
+        reconcile_time_signature_tokens(
+            remove_duplicated_symbols(symbols, initial_length=initial_length)
+        ),
+        initial_length=initial_length,
     )
 
 
@@ -841,7 +853,8 @@ def parse_staffs(
                         continue
                     flat_symbols.extend(symbols)
                     flat_symbols.append(EncodedSymbol("newline"))
-            return [_clean_up_voice(flat_symbols)]
+            inh = inherited_times[0] if inherited_times else None
+            return [_clean_up_voice(flat_symbols, inherited_time=inh)]
         else:
             eprint("Staffs are hidden in some systems, parts of the systems:", assigned)
             parts = assigned
@@ -994,5 +1007,6 @@ def parse_staffs(
             result_for_voice.extend(symbols)
             result_for_voice.append(EncodedSymbol("newline"))
 
-        voices.append(_clean_up_voice(result_for_voice))
+        inh = inherited_times[voice] if inherited_times and voice < len(inherited_times) else None
+        voices.append(_clean_up_voice(result_for_voice, inherited_time=inh))
     return voices

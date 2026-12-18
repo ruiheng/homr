@@ -29,3 +29,31 @@ def crop_image_and_return_new_top(
     y2_limited = _limit_y(image, y_max)
     new_top_x = np.array([x1_limited, y1_limited])
     return image[y1_limited:y2_limited, x1_limited:x2_limited], new_top_x
+
+
+def crop_image_padded(
+    image: NDArray,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    fill: int = 255,
+) -> tuple[NDArray, NDArray]:
+    """Crop ``[x1:x2, y1:y2]`` preserving exact requested dimensions by white-padding out-of-bounds areas."""
+    xi1 = int(round(min(x1, x2)))
+    yi1 = int(round(min(y1, y2)))
+    xi2 = max(xi1 + 1, int(round(max(x1, x2))))
+    yi2 = max(yi1 + 1, int(round(max(y1, y2))))
+    out_shape = (yi2 - yi1, xi2 - xi1, *image.shape[2:])
+    out = np.full(out_shape, fill, dtype=image.dtype)
+
+    src_x1 = max(0, xi1)
+    src_y1 = max(0, yi1)
+    src_x2 = min(image.shape[1], xi2)
+    src_y2 = min(image.shape[0], yi2)
+    if src_x2 > src_x1 and src_y2 > src_y1:
+        out[
+            src_y1 - yi1 : src_y2 - yi1,
+            src_x1 - xi1 : src_x2 - xi1,
+        ] = image[src_y1:src_y2, src_x1:src_x2]
+    return out, np.array([xi1, yi1])

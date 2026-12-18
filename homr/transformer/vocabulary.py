@@ -694,18 +694,22 @@ def _remove_redudant_clefs_keys_and_time_signatures(
 def _remove_duplicated_piches(chord: list[EncodedSymbol]) -> list[EncodedSymbol]:
     if len(chord) <= 1 or not chord[0].rhythm.startswith(("note", "rest")):
         return chord
-    by_pitch: dict[str, EncodedSymbol] = {}
-    order_of_appearance = []
+    by_key: dict[tuple[str, str, bool], EncodedSymbol] = {}
+    order_of_appearance: list[tuple[str, str, bool]] = []
     for symbol in chord:
-        key = symbol.pitch + " " + symbol.position
-        if key in by_pitch:
-            if symbol.get_duration().fraction > by_pitch[key].get_duration().fraction:
-                by_pitch[symbol.pitch] = symbol
+        dur = symbol.get_duration().fraction
+        key = (symbol.pitch, symbol.position, dur == 0)
+        if key in by_key:
+            prev_dur = by_key[key].get_duration().fraction
+            # Keep the shorter positive duration so deduplicating a shared notehead
+            # preserves the voice's timing step (and any ongoing tuplet chain).
+            if 0 < dur < prev_dur:
+                by_key[key] = symbol
         else:
-            by_pitch[key] = symbol
+            by_key[key] = symbol
             order_of_appearance.append(key)
 
-    return [by_pitch[s] for s in order_of_appearance]
+    return [by_key[k] for k in order_of_appearance]
 
 
 def _group_into_chords(symbols: list[EncodedSymbol]) -> list[list[EncodedSymbol]]:
@@ -871,20 +875,28 @@ class MeasureTimeSegment:
     segment_id: int
     explicit_length: Fraction | None
     time_signatures: tuple[EncodedSymbol, ...]
+    inherited: bool = False
 
 
 def segment_measures_by_time_signature(
     measures: Sequence[Sequence[Sequence[EncodedSymbol]]],
+    *,
+    initial_length: Fraction | None = None,
 ) -> list[MeasureTimeSegment]:
     """Assign each measure a time-signature segment ID and resolved explicit length.
 
     Consolidates all `timeSignature` tokens within a measure so a sibling non-explicit
     token (e.g. lower-staff `timeSignature/8` alongside upper-staff `timeSignature6/8`)
-    never clears an explicit length or opens a spurious empty segment.
+    never clears an explicit length or opens a spurious empty segment. When ``initial_length``
+    is provided (from cross-page meter inheritance), measures before the first explicit
+    ``timeSignature`` token inherit that length with ``inherited=True``.
     """
     result: list[MeasureTimeSegment] = []
     segment_id = 0
-    current_explicit: Fraction | None = None
+    current_explicit: Fraction | None = (
+        initial_length if initial_length is not None and initial_length > 0 else None
+    )
+    is_inherited = current_explicit is not None
     saw_time_sig = False
     for idx, measure in enumerate(measures):
         ts_syms = tuple(
@@ -894,6 +906,7 @@ def segment_measures_by_time_signature(
             if saw_time_sig or idx > 0:
                 segment_id += 1
             saw_time_sig = True
+            is_inherited = False
             current_explicit = next(
                 (
                     val
@@ -902,11 +915,15 @@ def segment_measures_by_time_signature(
                 ),
                 None,
             )
-        result.append(MeasureTimeSegment(segment_id, current_explicit, ts_syms))
+        result.append(MeasureTimeSegment(segment_id, current_explicit, ts_syms, is_inherited))
     return result
 
 
-def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) -> list[Fraction]:
+def _typical_durations_per_measure(
+    measures: list[list[list[EncodedSymbol]]],
+    *,
+    initial_length: Fraction | None = None,
+) -> list[Fraction]:
     """
     Compute the expected bar length per measure segmented by timeSignature tokens.
 
@@ -914,9 +931,11 @@ def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) ->
     segment has fewer than 2 non-empty measures), but trusts an explicit `timeSignatureN/D`
     when over-eager tuplets shrink the segment's raw median below `exp` while the
     tuplet-stripped (plain) median matches `exp` exactly (e.g. compound 6/8 pages
-    where >50% of bars have false 3:2 triplets).
+    where >50% of bars have false 3:2 triplets), or when an inherited page meter is
+    exceeded by unmarked full-bar triplets (e.g. 4/4 passage written with unmarked 12/8
+    eighth triplets where raw median is 3/2 while valid opening bars are 1/1).
     """
-    segs = segment_measures_by_time_signature(measures)
+    segs = segment_measures_by_time_signature(measures, initial_length=initial_length)
     seg_raw: dict[int, list[Fraction]] = defaultdict(list)
     seg_plain: dict[int, list[Fraction]] = defaultdict(list)
     for measure, seg in zip(measures, segs, strict=True):
@@ -939,7 +958,15 @@ def _typical_durations_per_measure(measures: list[list[list[EncodedSymbol]]]) ->
         if (
             exp is not None
             and raw_lens
-            and (seg_raw_med == exp or (seg_raw_med < exp and seg_plain_med == exp))
+            and (
+                seg_raw_med == exp
+                or (seg_raw_med < exp and seg_plain_med == exp)
+                or (
+                    seg.inherited
+                    and seg_raw_med > exp
+                    and (any(d == exp for d in raw_lens) or seg_raw_med == exp * Fraction(3, 2))
+                )
+            )
         ):
             targets.append(exp)
         else:
@@ -1191,7 +1218,11 @@ def _fix_incomplete_tuplets_in_measure(
     return updated
 
 
-def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[EncodedSymbol]]:
+def _fix_over_eager_tuplets(
+    chords: list[list[EncodedSymbol]],
+    *,
+    initial_length: Fraction | None = None,
+) -> list[list[EncodedSymbol]]:
     """
     The transformer tends to add too many tuplets, so we remove them
     per voice position based on the typical length of a measure.
@@ -1199,7 +1230,7 @@ def _fix_over_eager_tuplets(chords: list[list[EncodedSymbol]]) -> list[list[Enco
     measures = _group_into_measures(chords)
     if len(measures) < 2:
         return _flatten_measures(measures)
-    typicals = _typical_durations_per_measure(measures)
+    typicals = _typical_durations_per_measure(measures, initial_length=initial_length)
     result = []
     for i, (measure, typical) in enumerate(zip(measures, typicals, strict=True)):
         bad_positions = _positions_with_spurious_tuplets(measure, typical)
@@ -1245,11 +1276,14 @@ def _only_keep_lower_staff_if_there_is_a_clef(
 
 
 def remove_duplicated_symbols(
-    symbols: list[EncodedSymbol], cleanup_tuplets: bool = True
+    symbols: list[EncodedSymbol],
+    cleanup_tuplets: bool = True,
+    *,
+    initial_length: Fraction | None = None,
 ) -> list[EncodedSymbol]:
     chords = split_mixed_token_chords(_group_into_chords(symbols))
     if cleanup_tuplets:
-        chords = _fix_over_eager_tuplets(chords)
+        chords = _fix_over_eager_tuplets(chords, initial_length=initial_length)
         chords = _only_keep_lower_staff_if_there_is_a_clef(chords)
     chords = [_remove_duplicated_piches(c) for c in chords]
     chords = _remove_redudant_clefs_keys_and_time_signatures(chords)

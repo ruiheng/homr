@@ -20,7 +20,7 @@ import numpy as np
 
 from homr import constants
 from homr.debug import Debug
-from homr.image_utils import crop_image_and_return_new_top
+from homr.image_utils import crop_image_padded
 from homr.model import MultiStaff, Staff
 from homr.music_xml.tokens import (
     SymbolChord,
@@ -262,11 +262,10 @@ def prepare_staff_variant(
             )
         )
     )
-    img_h, img_w = src_img.shape[:2]
-    x0 = max(0, min(img_w - 1, x_min))
-    y0 = max(0, min(img_h - 1, y_min))
-    x1 = max(x0 + 1, min(img_w, x_max))
-    y1 = max(y0 + 1, min(img_h, y_max))
+    x0 = x_min
+    y0 = y_min
+    x1 = max(x0 + 1, x_max)
+    y1 = max(y0 + 1, y_max)
 
     reg_w = x1 - x0
     reg_h = y1 - y0
@@ -278,7 +277,7 @@ def prepare_staff_variant(
     y_offset = (_TR_OMR_MAX_HEIGHT - canvas_h) // 2
 
     if is_staff_nearly_straight(staff):
-        crop = src_img[y0:y1, x0:x1].copy()
+        crop, _ = crop_image_padded(src_img, x0, y0, x1, y1)
         if spec.erode_ink > 0:
             crop = cv2.dilate(crop, np.ones((2, 2), np.uint8), iterations=spec.erode_ink)
         resized = cv2.resize(crop, (canvas_w, canvas_h), interpolation=interp)
@@ -313,7 +312,7 @@ def prepare_staff_variant(
     # Curved/skewed page (e.g. camera photo): keep piecewise affine dewarping.
     pad_x = max(10, int(round(10.0 / max(scale_x, 0.1))))
     pad_y = max(50, int(round(50.0 / max(scale_y, 0.1))))
-    crop1, tl1 = crop_image_and_return_new_top(
+    crop1, tl1 = crop_image_padded(
         src_img, x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y
     )
     crop1 = crop1.copy()
@@ -336,7 +335,7 @@ def prepare_staff_variant(
     reg2_y0 = int(round((y0 - float(tl1[1])) * actual_sy))
     reg2_x1 = int(round((x1 - float(tl1[0])) * actual_sx))
     reg2_y1 = int(round((y1 - float(tl1[1])) * actual_sy))
-    crop2, tl2 = crop_image_and_return_new_top(dewarped, reg2_x0, reg2_y0, reg2_x1, reg2_y1)
+    crop2, tl2 = crop_image_padded(dewarped, reg2_x0, reg2_y0, reg2_x1, reg2_y1)
     crop2 = _remove_edge_black_contours(crop2.copy(), tu * actual_sy)
     resized = cv2.resize(crop2, (canvas_w, canvas_h), interpolation=cv2.INTER_LINEAR)
 
@@ -592,7 +591,10 @@ def _clean_voice_and_split_by_staff(
         combined.extend(syms)
         combined.append(EncodedSymbol("newline"))
     cleaned = restore_unmarked_triplets(
-        reconcile_time_signature_tokens(remove_duplicated_symbols(combined))
+        reconcile_time_signature_tokens(
+            remove_duplicated_symbols(combined, initial_length=inherited_length)
+        ),
+        initial_length=inherited_length,
     )
     groups = split_mixed_chords([SymbolChord(s) for s in sort_token_chords(cleaned)])
     measures = _split_measures(groups)

@@ -14,7 +14,9 @@ from homr.transformer.vocabulary import (
     EncodedSymbol,
     explicit_time_signature_length,
     is_barline_or_repeat,
+    is_lower_position,
     is_power_of_two,
+    is_upper_or_has_no_position,
     segment_measures_by_time_signature,
     sort_token_chords,
     split_mixed_chord_tokens,
@@ -141,17 +143,32 @@ _STANDARD_METER_LENGTHS = frozenset({
     Fraction(3, 2),
 })
 
+# Additional regular/additive meter lengths (e.g. 5/4 or 6/8+4/8 = 10/8, 7/4, 5/8, 7/8)
+# accepted only when corroborated by unanimous cross-staff grand-staff agreement with zero
+# support for the OCR-read numerator.
+_ADDITIVE_METER_LENGTHS = _STANDARD_METER_LENGTHS | frozenset({
+    Fraction(5, 8),
+    Fraction(7, 8),
+    Fraction(5, 4),
+    Fraction(7, 4),
+})
+
 
 def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     """Downgrade an explicit OCR time signature when the segment's measures contradict it.
 
-    OCR occasionally misreads stylized digits (e.g. reading 3/4 as 5/4) and writes an
-    explicit numerator that forces wrong bar targets and page-to-page inheritance.
-    When at least 3 full measures in a segment exist, >= 75% agree on one standard regular
-    bar length different from the explicit time signature, and < 15% of measures contain
-    any voice matching the explicit signature, strip the contradictory numerator so the
-    length-based estimator recovers the true meter (while never altering equal-length
-    equivalents such as 3/4 vs 6/8 or downgrading into odd-eighth meters like 7/8).
+    OCR occasionally misreads stylized digits (e.g. reading 3/4 as 5/4) or additive time
+    signatures (e.g. reading 6/8 + 4/8 as 4/8 or 6/8) and writes an explicit numerator that
+    forces wrong bar targets and page-to-page inheritance.
+    Downgrades in two strictly guarded regimes:
+    1. Regular segment (>= 3 full measures): >= 75% agree on one standard regular bar length
+       different from the explicit time signature, and < 15% of measures match the explicit
+       signature.
+    2. Unanimous grand-staff agreement (>= 2 measures, e.g. 2-bar additive 6/8+4/8=10/8
+       sections): 0 measures match the explicit signature, and every measure (for len=2) or
+       >= 75% (for len>=3) has both upper and lower staves independently agreeing on the exact
+       same meter length in ``_ADDITIVE_METER_LENGTHS`` whose numerator is an integer under the
+       OCR denominator.
     """
     if not any(s.rhythm.startswith("timeSignature") for s in symbols):
         return symbols
@@ -159,7 +176,8 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
     measures = _split_measures(groups)
     segs = segment_measures_by_time_signature([[g.symbols for g in m] for m in measures])
     # Collect segments keyed by their leading explicit timeSignature symbol(s).
-    MeasureEntry = tuple[Fraction, frozenset[Fraction]]
+    # Each entry stores (consensus_len, voice_dur_set, cross_staff_unanimous_len_or_None).
+    MeasureEntry = tuple[Fraction, frozenset[Fraction], Fraction | None]
     segments: list[tuple[list[EncodedSymbol], Fraction, list[MeasureEntry]]] = []
     cur_ts: list[EncodedSymbol] = []
     cur_exp: Fraction | None = None
@@ -187,37 +205,73 @@ def reconcile_time_signature_tokens(symbols: list[EncodedSymbol]) -> list[Encode
                 cur_exp = seg.explicit_length
                 cur_lens = []
             cur_seg_id = seg.segment_id
-        raw_voice_durs = [d for d in _pure_position_durations(measure).values() if d > 0]
+        pos_durs = {p: d for p, d in _pure_position_durations(measure).items() if d > 0}
+        raw_voice_durs = list(pos_durs.values())
         length_val = _consensus_duration(raw_voice_durs)
         if length_val > 0:
-            cur_lens.append((length_val, frozenset(raw_voice_durs)))
+            has_upper = any(is_upper_or_has_no_position(p) for p in pos_durs)
+            has_lower = any(is_lower_position(p) for p in pos_durs)
+            unanimous = (
+                length_val if (has_upper and has_lower and len(set(raw_voice_durs)) == 1) else None
+            )
+            cur_lens.append((length_val, frozenset(raw_voice_durs), unanimous))
     flush()
 
     downgrade: dict[int, str] = {}
     for ts_syms, exp, entries in segments:
         sample = entries[1:-1] if len(entries) >= 5 else entries
-        if len(sample) < 3:
-            continue
-        counts = Counter(length_val for length_val, _ in sample)
-        mode_len, mode_count = counts.most_common(1)[0]
-        # Allow 4/2 (double alla breve, 2 whole notes) specifically when OCR read 2/2 (/2 denominator),
-        # never allowing merged 4/4 bars without barlines to turn into 8/4.
-        is_double_alla_breve = (
-            mode_len == Fraction(2, 1)
-            and exp == Fraction(1, 1)
-            and any(sym.rhythm == "timeSignature2/2" for sym in ts_syms)
-        )
-        if mode_len == exp or (mode_len not in _STANDARD_METER_LENGTHS and not is_double_alla_breve):
-            continue
-        if mode_count < 3 or mode_count * 4 < len(sample) * 3:
-            continue
-        if is_double_alla_breve:
-            # In a true 4/2 fugue, whole-note rests or half-bar inner voices naturally sum to 1 (= 2/2)
-            # inside bars whose sounding voices reach 2 (= 4/2); only bars bounded by 2/2 support 2/2.
-            exp_supported = sum(1 for _, voice_durs in sample if max(voice_durs) == exp)
-        else:
-            exp_supported = sum(1 for _, voice_durs in sample if exp in voice_durs)
-        if exp_supported * 20 >= len(sample) * 3:  # >= 15%
+        mode_len: Fraction | None = None
+        if len(sample) >= 3:
+            counts = Counter(length_val for length_val, _, _ in sample)
+            cand_len, mode_count = counts.most_common(1)[0]
+            # Allow 4/2 (double alla breve, 2 whole notes) specifically when OCR read 2/2 (/2 denominator),
+            # never allowing merged 4/4 bars without barlines to turn into 8/4.
+            is_double_alla_breve = (
+                cand_len == Fraction(2, 1)
+                and exp == Fraction(1, 1)
+                and any(sym.rhythm == "timeSignature2/2" for sym in ts_syms)
+            )
+            if (
+                cand_len != exp
+                and (cand_len in _STANDARD_METER_LENGTHS or is_double_alla_breve)
+                and mode_count >= 3
+                and mode_count * 4 >= len(sample) * 3
+            ):
+                if is_double_alla_breve:
+                    # In a true 4/2 fugue, whole-note rests or half-bar inner voices naturally sum to 1 (= 2/2)
+                    # inside bars whose sounding voices reach 2 (= 4/2); only bars bounded by 2/2 support 2/2.
+                    exp_supported = sum(1 for _, voice_durs, _ in sample if max(voice_durs) == exp)
+                else:
+                    exp_supported = sum(1 for _, voice_durs, _ in sample if exp in voice_durs)
+                if exp_supported * 20 < len(sample) * 3:  # < 15%
+                    mode_len = cand_len
+
+        if mode_len is None and len(entries) >= 2:
+            exp_supported_all = sum(1 for _, voice_durs, _ in entries if exp in voice_durs)
+            if exp_supported_all == 0:
+                unanimous_lens = [u for _, _, u in entries if u is not None]
+                if len(unanimous_lens) >= 2:
+                    u_len, u_count = Counter(unanimous_lens).most_common(1)[0]
+                    needed = len(entries) if len(entries) == 2 else (len(entries) * 3 + 3) // 4
+                    if (
+                        u_len != exp
+                        and u_len in _ADDITIVE_METER_LENGTHS
+                        and u_count >= needed
+                    ):
+                        # Require at least one explicit OCR symbol whose denominator divides u_len cleanly
+                        # (e.g. 6/8+4/8 read as 4/8 or 6/8 -> denom 8, u_len = 5/4 -> 10/8).
+                        denom_ok = False
+                        for sym in ts_syms:
+                            if explicit_time_signature_length(sym.rhythm) is None:
+                                continue
+                            _, _, denom_str = sym.rhythm.partition("/")
+                            if denom_str.isdigit() and (u_len * int(denom_str)).denominator == 1:
+                                denom_ok = True
+                                break
+                        if denom_ok:
+                            mode_len = u_len
+
+        if mode_len is None:
             continue
         for sym in ts_syms:
             if explicit_time_signature_length(sym.rhythm) is None:

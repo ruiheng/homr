@@ -26,7 +26,9 @@ from typing import NamedTuple
 from homr.transformer.vocabulary import (
     EncodedSymbol,
     is_barline_or_repeat,
+    is_lower_position,
     is_power_of_two,
+    is_upper_or_has_no_position,
     segment_measures_by_time_signature,
     sort_token_chords,
 )
@@ -277,14 +279,19 @@ def _voice_durations(
 
 
 def _expected_measure_lengths(
-    symbols: list[EncodedSymbol], measures: list[Measure]
+    symbols: list[EncodedSymbol],
+    measures: list[Measure],
+    *,
+    initial_length: Fraction | None = None,
 ) -> list[Fraction | None]:
     """
     Expected bar length per measure when reliably known from either an explicit
-    `timeSignatureN/D` or at least two break-free reference measures in the same
-    time-signature segment.
+    `timeSignatureN/D` (or cross-page `initial_length`) or at least two break-free
+    reference measures in the same time-signature segment.
     """
-    segs = segment_measures_by_time_signature(_split_into_chord_measures(symbols))
+    segs = segment_measures_by_time_signature(
+        _split_into_chord_measures(symbols), initial_length=initial_length
+    )
     segment_clean: dict[int, list[Fraction]] = {}
     for measure, seg in zip(measures, segs, strict=True):
         if not measure or _count_breaks(measure)[0] != 0:
@@ -652,19 +659,127 @@ def _choose_overfull_voice_triplets(
     return resolved
 
 
+def _choose_cross_staff_triplets(
+    measure: Measure,
+    symbols: list[EncodedSymbol],
+    existing: frozenset[int],
+    expected: Fraction | None,
+    confirmed: bool,
+) -> list[frozenset[int]]:
+    """
+    Restore unmarked triplets split sequentially across staves (e.g. piano cross-staff
+    arpeggios where ``lower`` plays the first 3 sixteenths and ``upper2`` continues with
+    9 sixteenths in 2/4, totaling 12 sixteenths = 1/2 whole note under 3:2 compression).
+
+    Strictly requires:
+    - Confirmed meter segment and no voice already at exact ``expected``;
+    - A set of voices spanning both upper and lower staves whose symbols are exclusively
+      plain notes/rests of the same value ``val`` in ``{8, 16, 32}`` (none in ``existing``);
+    - Strict mutual exclusion between participating voices (at most one active per chord),
+      so simultaneous two-hand plain passages are never mistaken for a cross-staff run;
+    - Total participating chord count is ``3k`` (``k >= 2``), contains at least one note,
+      and compresses under 3:2 to exact ``expected`` while resolving at least one voice
+      that overshot ``expected``.
+    """
+    if expected is None or not confirmed or not measure:
+        return []
+    if _get_length(measure) > _MAX_MEASURE_LENGTH:
+        return []
+    durs = _voice_durations(measure, existing)
+    if not durs or any(d == expected for d in durs.values()):
+        return []
+
+    voice_chords: dict[str, list[tuple[int, str, bool, list[int]]]] = {}
+    for pos, chord in enumerate(measure):
+        by_v: dict[str, list[int]] = {}
+        for v, dur, idx in chord:
+            if dur > 0:
+                by_v.setdefault(v, []).append(idx)
+        for v, idxs in by_v.items():
+            if any(idx in existing for idx in idxs):
+                val = ""
+                has_note = False
+            else:
+                matches = [_PLAIN.match(symbols[idx].rhythm) for idx in idxs]
+                vals = {m[2] for m in matches if m is not None}
+                val = vals.pop() if all(matches) and len(vals) == 1 else ""
+                has_note = any(symbols[idx].rhythm.startswith("note") for idx in idxs)
+            voice_chords.setdefault(v, []).append((pos, val, has_note, idxs))
+
+    matches_by_val: list[list[frozenset[int]]] = []
+    for val in ("8", "16", "32"):
+        unit = Fraction(1, int(val))
+        need = (expected * Fraction(3, 2)) / unit
+        if need.denominator != 1 or int(need) < 6 or int(need) % 3 != 0:
+            continue
+        need_int = int(need)
+
+        pure_voices = [
+            v
+            for v, entries in sorted(voice_chords.items())
+            if entries and all(e[1] == val for e in entries)
+        ]
+        if not (
+            any(is_upper_or_has_no_position(v) for v in pure_voices)
+            and any(is_lower_position(v) for v in pure_voices)
+        ):
+            continue
+        if not any(durs.get(v, Fraction(0)) > expected for v in pure_voices):
+            continue
+
+        # Check strict mutual exclusion across participating voices in every chord.
+        seen_positions: set[int] = set()
+        ordered_events: list[tuple[int, bool, list[int]]] = []
+        overlap = False
+        for v in pure_voices:
+            for pos, _, has_note, idxs in voice_chords[v]:
+                if pos in seen_positions:
+                    overlap = True
+                    break
+                seen_positions.add(pos)
+                ordered_events.append((pos, has_note, idxs))
+            if overlap:
+                break
+        if overlap or len(ordered_events) != need_int:
+            continue
+        if not any(has_note for _, has_note, _ in ordered_events):
+            continue
+
+        ordered_events.sort(key=lambda e: e[0])
+        groups = [
+            frozenset(idx for _, _, idxs in ordered_events[k : k + 3] for idx in idxs)
+            for k in range(0, len(ordered_events), 3)
+        ]
+        matches_by_val.append(groups)
+
+    return matches_by_val[0] if len(matches_by_val) == 1 else []
+
+
 def _confirmed_expected_flags(
     symbols: list[EncodedSymbol],
     measures: list[Measure],
     expected: list[Fraction | None],
+    *,
+    initial_length: Fraction | None = None,
+    picked_per_measure: list[list[frozenset[int]]] | None = None,
 ) -> list[bool]:
-    """Return True per measure when at least one clean bar in its meter segment matches expected."""
-    segs = segment_measures_by_time_signature(_split_into_chord_measures(symbols))
+    """Return True per measure when its meter segment is corroborated by a clean bar at expected
+    (or, for an inherited page meter, by a break-resolved triplet bar reaching expected)."""
+    segs = segment_measures_by_time_signature(
+        _split_into_chord_measures(symbols), initial_length=initial_length
+    )
     confirmed_segs: set[int] = set()
-    for measure, seg, exp in zip(measures, segs, expected, strict=True):
-        if exp is None or not measure or _count_breaks(measure)[0] != 0:
+    for idx, (measure, seg, exp) in enumerate(zip(measures, segs, expected, strict=True)):
+        if exp is None or not measure:
             continue
-        if max(_voice_durations(measure).values(), default=Fraction(0)) == exp:
-            confirmed_segs.add(seg.segment_id)
+        if _count_breaks(measure)[0] == 0:
+            if max(_voice_durations(measure).values(), default=Fraction(0)) == exp:
+                confirmed_segs.add(seg.segment_id)
+                continue
+        if seg.inherited and picked_per_measure is not None and picked_per_measure[idx]:
+            picked_set = frozenset().union(*picked_per_measure[idx])
+            if any(d == exp for d in _voice_durations(measure, picked_set).values()):
+                confirmed_segs.add(seg.segment_id)
     return [seg.segment_id in confirmed_segs for seg in segs]
 
 
@@ -918,14 +1033,18 @@ def _resolve_page_gate(
         active = next_active
 
 
-def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
+def _restore_quintuplets(
+    symbols: list[EncodedSymbol],
+    *,
+    initial_length: Fraction | None = None,
+) -> list[EncodedSymbol]:
     """
     Restore 5:4 quintuplets whose symbols were misclassified as 3:2 triplets (e.g.
     five 16th triplets = 5/24 or four triplets + one plain 16th = 11/48 against a
     quarter note) or left plain without their "5".
     """
     measures = _split_into_measures(symbols)
-    expected = _expected_measure_lengths(symbols, measures)
+    expected = _expected_measure_lengths(symbols, measures, initial_length=initial_length)
     results_per_measure = [
         _choose_quintuplets(measure, symbols, exp)
         for measure, exp in zip(measures, expected, strict=True)
@@ -968,24 +1087,39 @@ def _restore_quintuplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
     return result
 
 
-def restore_unmarked_triplets(symbols: list[EncodedSymbol]) -> list[EncodedSymbol]:
+def restore_unmarked_triplets(
+    symbols: list[EncodedSymbol],
+    *,
+    initial_length: Fraction | None = None,
+) -> list[EncodedSymbol]:
     """
     Takes the symbols of one voice of a page and returns them with unmarked triplets
     and misclassified/unmarked quintuplets restored.
     """
-    symbols = _restore_quintuplets(symbols)
+    symbols = _restore_quintuplets(symbols, initial_length=initial_length)
     measures = _split_into_measures(symbols)
-    expected = _expected_measure_lengths(symbols, measures)
-    confirmed = _confirmed_expected_flags(symbols, measures, expected)
-    picked_per_measure: list[list[frozenset[int]]] = []
+    expected = _expected_measure_lengths(symbols, measures, initial_length=initial_length)
+    picked_per_measure: list[list[frozenset[int]]] = [
+        _choose_triplets(measure, symbols, exp)
+        for measure, exp in zip(measures, expected, strict=True)
+    ]
+    confirmed = _confirmed_expected_flags(
+        symbols,
+        measures,
+        expected,
+        initial_length=initial_length,
+        picked_per_measure=picked_per_measure,
+    )
     uniform_per_measure: list[list[frozenset[int]]] = []
-    for measure, exp, is_conf in zip(measures, expected, confirmed, strict=True):
-        picked = _choose_triplets(measure, symbols, exp)
+    for measure, picked, exp, is_conf in zip(
+        measures, picked_per_measure, expected, confirmed, strict=True
+    ):
         existing = frozenset().union(*picked) if picked else frozenset()
         extra = _choose_uniform_triplets(measure, symbols, existing, exp, is_conf)
         if not extra:
             extra = _choose_overfull_voice_triplets(measure, symbols, existing, exp, is_conf)
-        picked_per_measure.append(picked)
+        if not extra:
+            extra = _choose_cross_staff_triplets(measure, symbols, existing, exp, is_conf)
         uniform_per_measure.append(extra)
     # Uniform-triplet bundles are proved break-free only with their measure's `picked`
     # triplets also applied, so each bundle gates atomically on `picked + extra`.
