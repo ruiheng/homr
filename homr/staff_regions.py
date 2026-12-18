@@ -18,7 +18,7 @@ class StaffRegions:
             and _overlaps_horizontally(staff, other)
         ]
         if len(staffs_above) == 0:
-            return 0
+            return -1e12  # symmetric with get_start_of_closest_staff_below for padded top crops
 
         return max(staffs_above)
 
@@ -34,3 +34,15 @@ class StaffRegions:
             return 1e12  # should be larger than the height of every reasonable image
 
         return min(staffs_below)
+
+    def get_vertical_bounds(self, staff: Staff, pad_y: float) -> tuple[float, float]:
+        """Compute symmetric vertical crop bounds clamped only by neighboring staffs."""
+        y_min = min(
+            staff.min_y,
+            max(staff.min_y - pad_y, self.get_start_of_closest_staff_above(staff)),
+        )
+        y_max = max(
+            staff.max_y,
+            min(staff.max_y + pad_y, self.get_start_of_closest_staff_below(staff)),
+        )
+        return y_min, y_max

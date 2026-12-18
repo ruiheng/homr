@@ -938,6 +938,7 @@ def _typical_durations_per_measure(
     segs = segment_measures_by_time_signature(measures, initial_length=initial_length)
     seg_raw: dict[int, list[Fraction]] = defaultdict(list)
     seg_plain: dict[int, list[Fraction]] = defaultdict(list)
+    seg_has_complete_triplet: dict[int, bool] = defaultdict(bool)
     for measure, seg in zip(measures, segs, strict=True):
         raw_d = _get_duration_of_measure(measure, strip_tuplets=False)
         plain_d = _get_duration_of_measure(measure, strip_tuplets=True)
@@ -945,6 +946,21 @@ def _typical_durations_per_measure(
             seg_raw[seg.segment_id].append(raw_d)
         if plain_d > 0:
             seg_plain[seg.segment_id].append(plain_d)
+        if (
+            seg.inherited
+            and seg.explicit_length is not None
+            and raw_d >= seg.explicit_length
+            and raw_d < plain_d
+            and not seg_has_complete_triplet[seg.segment_id]
+        ):
+            triplet_positions = {
+                s.position
+                for chord in measure
+                for s in chord
+                if s.is_tuplet() and (s.get_duration().actual_notes, s.get_duration().normal_notes) == (3, 2)
+            }
+            if any(not _has_incomplete_tuplet_run(measure, pos) for pos in triplet_positions):
+                seg_has_complete_triplet[seg.segment_id] = True
 
     fallback = _get_typical_duration_of_measures(measures)
     targets: list[Fraction] = []
@@ -964,7 +980,13 @@ def _typical_durations_per_measure(
                 or (
                     seg.inherited
                     and seg_raw_med > exp
-                    and (any(d == exp for d in raw_lens) or seg_raw_med == exp * Fraction(3, 2))
+                    and (
+                        any(d == exp for d in raw_lens)
+                        or (
+                            seg_raw_med == exp * Fraction(3, 2)
+                            and seg_has_complete_triplet.get(seg.segment_id, False)
+                        )
+                    )
                 )
             )
         ):

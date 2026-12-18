@@ -27,7 +27,7 @@ class TestStaffRegions(unittest.TestCase):
         system1 = MultiStaff([_build_staff(100, 200), _build_staff(300, 400)], [])
         system2 = MultiStaff([_build_staff(500, 600), _build_staff(700, 800)], [])
         regions = StaffRegions([system1, system2])
-        self.assertEqual(0, regions.get_start_of_closest_staff_above(_build_staff(100, 140)))
+        self.assertEqual(-1e12, regions.get_start_of_closest_staff_above(_build_staff(100, 140)))
         self.assertEqual(200, regions.get_start_of_closest_staff_above(_build_staff(201, 241)))
         self.assertEqual(400, regions.get_start_of_closest_staff_above(_build_staff(500, 540)))
         self.assertEqual(600, regions.get_start_of_closest_staff_above(_build_staff(633, 673)))
@@ -105,3 +105,17 @@ class TestStaffRegions(unittest.TestCase):
         reg = _calculate_region(thin, regions)
         self.assertGreaterEqual(int(reg[2] - reg[0]), 1)
         self.assertGreaterEqual(int(reg[3] - reg[1]), 1)
+
+    def test_top_and_bottom_edge_staffs_get_symmetric_vertical_padding(self) -> None:
+        # Top staff sitting at y=10 (unit=20 -> pad_y=80) must extend into negative y (-70)
+        # symmetrically with a bottom staff extending past the page bottom.
+        top = _make_staff(20.0, 220.0, 10.0, unit=20.0)
+        bottom = _make_staff(20.0, 220.0, 410.0, unit=20.0)
+        regions = StaffRegions([MultiStaff([top], []), MultiStaff([bottom], [])])
+
+        top_reg = _calculate_region(top, regions)
+        bot_reg = _calculate_region(bottom, regions)
+        self.assertEqual(int(top.min_y - top_reg[1]), 80)
+        self.assertEqual(int(bot_reg[3] - bottom.max_y), 80)
+        self.assertLess(int(top_reg[1]), 0)
+        self.assertEqual(int(top_reg[3] - top_reg[1]), int(bot_reg[3] - bot_reg[1]))

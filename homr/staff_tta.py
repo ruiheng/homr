@@ -246,22 +246,9 @@ def prepare_staff_variant(
     margin_mult = spec.margin_mult_true if staff.is_grandstaff else max(4.0, spec.margin_mult_true)
     x_min = int(round(staff.min_x - 2.0 * tu))
     x_max = int(round(staff.max_x + 2.0 * tu))
-    y_min = int(
-        round(
-            max(
-                staff.min_y - margin_mult * tu,
-                regions.get_start_of_closest_staff_above(staff),
-            )
-        )
-    )
-    y_max = int(
-        round(
-            min(
-                staff.max_y + margin_mult * tu,
-                regions.get_start_of_closest_staff_below(staff),
-            )
-        )
-    )
+    raw_y_min, raw_y_max = regions.get_vertical_bounds(staff, margin_mult * tu)
+    y_min = int(round(raw_y_min))
+    y_max = int(round(raw_y_max))
     x0 = x_min
     y0 = y_min
     x1 = max(x0 + 1, x_max)

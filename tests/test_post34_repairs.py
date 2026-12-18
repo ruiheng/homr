@@ -4,11 +4,19 @@ from fractions import Fraction
 import numpy as np
 
 from homr.image_utils import crop_image_padded
-from homr.music_xml.tokens import reconcile_time_signature_tokens, time_signature_of
+from homr.model import MultiStaff, Staff, StaffPoint
+from homr.music_xml.tokens import (
+    group_into_chords,
+    reconcile_time_signature_tokens,
+    time_signature_of,
+)
 from homr.point_mapping import undo_crop
 from homr.staff_parsing import _clean_up_voice
+from homr.staff_regions import StaffRegions
+from homr.staff_tta import StaffTtaSpec, prepare_staff_variant
 from homr.transformer.vocabulary import EncodedSymbol, remove_duplicated_symbols
 from homr.triplet_restoration import restore_unmarked_triplets
+from homr.debug import Debug
 
 
 def _sym(rhythm: str, pitch: str = "C4", pos: str = "upper") -> EncodedSymbol:
@@ -185,6 +193,144 @@ class TestPost34Repairs(unittest.TestCase):
         restored = restore_unmarked_triplets(syms)
         triplets = [s for s in restored if s.rhythm == "note_24"]
         self.assertEqual(triplets, [])
+
+    def test_cross_staff_rejects_single_side_stray_rest(self) -> None:
+        # Upper has 11 plain 16th notes + lower has 1 stray 16th rest: must NOT trigger
+        # cross-staff triplet restoration because lower has no actual notes (and runs != 3k).
+        syms: list[EncodedSymbol] = [
+            *_chord(_sym("clef_G2", "_", "upper"), _sym("clef_F4", "_", "lower")),
+            _sym("timeSignature2/4", "_", "."),
+            *_chord(_sym("note_4", "E5", "upper"), _sym("note_4", "C3", "lower")),
+            *_chord(_sym("note_4", "G5", "upper"), _sym("note_4", "G3", "lower")),
+            _sym("barline", "_", "."),
+        ]
+        for _ in range(2):
+            syms.append(_sym("rest_16", "_", "lower"))
+            for _ in range(11):
+                syms.append(_sym("note_16", "G4", "upper"))
+            syms.append(_sym("barline", "_", "."))
+
+        restored = restore_unmarked_triplets(syms)
+        triplets = [s for s in restored if s.rhythm in ("note_24", "rest_24")]
+        self.assertEqual(triplets, [])
+
+    def test_cross_staff_rejects_non_triplet_aligned_handoffs(self) -> None:
+        # Alternating lower(1) -> upper2(3) -> lower(2) -> upper2(6) has 3+9=12 events,
+        # but lower's contiguous runs (1 and 2) are not multiples of 3 and would violate
+        # binary beat-grid handoffs in _set_measure_start_times.
+        syms: list[EncodedSymbol] = [
+            *_chord(_sym("clef_G2", "_", "upper"), _sym("clef_F4", "_", "lower")),
+            _sym("timeSignature2/4", "_", "."),
+            *_chord(_sym("note_4", "E5", "upper"), _sym("note_4", "C3", "lower")),
+            *_chord(_sym("note_4", "G5", "upper"), _sym("note_4", "G3", "lower")),
+            _sym("barline", "_", "."),
+        ]
+        for _ in range(2):
+            syms.append(_sym("note_16", "C3", "lower"))
+            for _ in range(3):
+                syms.append(_sym("note_16", "G4", "upper2"))
+            for _ in range(2):
+                syms.append(_sym("note_16", "E3", "lower"))
+            for _ in range(6):
+                syms.append(_sym("note_16", "C5", "upper2"))
+            syms.append(_sym("barline", "_", "."))
+
+        restored = restore_unmarked_triplets(syms)
+        triplets = [s for s in restored if s.rhythm == "note_24"]
+        self.assertEqual(triplets, [])
+
+    def test_cross_staff_restores_symmetric_6_plus_6_arpeggio_on_binary_grid(self) -> None:
+        # 2/4 confirmed: lower(6 plain 16ths) -> upper2(6 plain 16ths) = 12 sequential 16ths.
+        # Both staves have notes, both runs are multiples of 3, and handoff lands cleanly at 1/4.
+        syms: list[EncodedSymbol] = [
+            *_chord(_sym("clef_G2", "_", "upper"), _sym("clef_F4", "_", "lower")),
+            _sym("timeSignature2/4", "_", "."),
+            *_chord(_sym("note_4", "E5", "upper"), _sym("note_4", "C3", "lower")),
+            *_chord(_sym("note_4", "G5", "upper"), _sym("note_4", "G3", "lower")),
+            _sym("barline", "_", "."),
+        ]
+        for _ in range(2):
+            for _ in range(6):
+                syms.append(_sym("note_16", "C3", "lower"))
+            for _ in range(6):
+                syms.append(_sym("note_16", "G4", "upper2"))
+            syms.append(_sym("barline", "_", "."))
+
+        restored = restore_unmarked_triplets(syms)
+        triplets = [s for s in restored if s.rhythm == "note_24"]
+        self.assertEqual(len(triplets), 24)
+        # Verify handoff in bar 2 starts at exact binary quarter-note grid (1/4).
+        groups = group_into_chords(restored, expected_length=Fraction(1, 2))
+        bar2_upper2 = [
+            g.start
+            for g in groups
+            if g.is_notes() and any(s.position == "upper2" for s in g.symbols)
+        ]
+        self.assertEqual(bar2_upper2[0], Fraction(1, 4))
+
+    def test_inherited_meter_missed_change_2_4_to_3_4_strips_stray_incomplete_tuplet(self) -> None:
+        # Page 1 was 2/4 (inherited exp=1/2), page 2 actually switched to 3/4 with missed
+        # timeSignature3/4 and bar 1 has a stray incomplete note_12 instead of note_8.
+        # Must NOT trust inherited 1/2 (which would skip stripping toward 3/4).
+        syms: list[EncodedSymbol] = [_sym("clef_G2", "_", "upper")]
+        # Bar 1: 5 plain eighths + 1 stray note_12 (raw = 5/8 + 1/12 = 17/24, plain = 3/4)
+        for _ in range(5):
+            syms.append(_sym("note_8", "E4", "upper"))
+        syms.append(_sym("note_12", "F4", "upper"))
+        syms.append(_sym("barline", "_", "."))
+        # Bars 2-4: clean 3/4
+        for _ in range(3):
+            for _ in range(3):
+                syms.append(_sym("note_4", "E4", "upper"))
+            syms.append(_sym("barline", "_", "."))
+
+        cleaned = _clean_up_voice(syms, inherited_time=("2", "4"))
+        self.assertFalse(any(s.rhythm == "note_12" for s in cleaned))
+
+    def test_inherited_meter_partial_complete_triplets_still_protected(self) -> None:
+        # Inherited 4/4 page with NO full d==1 bar: bar 1 has 2 complete labeled 8th-triplet
+        # groups + 6 unmarked eighths (raw=5/4, plain=3/2), bars 2-4 have 12 unmarked eighths.
+        # Bar 1's valid triplets must stay protected (not stripped to 3/2).
+        syms: list[EncodedSymbol] = [_sym("clef_G2", "_", "upper")]
+        for _ in range(6):
+            syms.append(_sym("note_12", "G4", "upper"))
+        for _ in range(6):
+            syms.append(_sym("note_8", "G4", "upper"))
+        syms.append(_sym("barline", "_", "."))
+        for _ in range(3):
+            for _ in range(12):
+                syms.append(_sym("note_8", "G4", "upper"))
+            syms.append(_sym("barline", "_", "."))
+
+        cleaned = _clean_up_voice(syms, inherited_time=("4", "4"))
+        self.assertGreaterEqual(sum(1 for s in cleaned if s.rhythm == "note_12"), 6)
+
+    def test_tta_prepare_staff_variant_pads_top_edge_symmetrically(self) -> None:
+        # Top-edge staff at y=6 with unit=10 and margin_mult=4 -> y0 = -34 (white-padded).
+        lines = [6.0 + 10.0 * i for i in range(5)]
+        staff = Staff([StaffPoint(20.0, lines, 0), StaffPoint(220.0, lines, 0)])
+        regions = StaffRegions([MultiStaff([staff], [])])
+        img = np.full((200, 300), 255, dtype=np.uint8)
+        for ly in lines:
+            img[int(ly) - 1 : int(ly) + 2, 20:220] = 20
+        orig_bgr = np.repeat(img[:, :, None], 3, axis=2)
+        debug = Debug(orig_bgr, "dummy.png", debug=False)
+        spec = StaffTtaSpec(name="test", margin_mult_true=4.0)
+        canvas, transformed, to_page = prepare_staff_variant(
+            debug, 0, staff, img, None, regions, spec
+        )
+        # Round-trip transformed top staff line back to page (20.0, 6.0).
+        first_pt = transformed.grid[0]
+        page_x, page_y = to_page((float(first_pt.x), float(first_pt.y[0])))
+        self.assertAlmostEqual(page_x, 20.0, places=1)
+        self.assertAlmostEqual(page_y, 6.0, places=1)
+        # Transformed top staff line must sit with full symmetric top padding (4*unit / 12*unit = 1/3 down).
+        last_line_y = float(first_pt.y[-1])
+        staff_h = last_line_y - float(first_pt.y[0])
+        self.assertGreater(float(first_pt.y[0]), staff_h * 0.9)
+        # Padded top margin is white (255), while drawn top staff line interior is dark ink.
+        self.assertEqual(int(canvas[0, int(round(first_pt.x)) + 20]), 255)
+        self.assertLess(int(canvas[int(round(first_pt.y[0])), int(round(first_pt.x)) + 20]), 100)
 
 
 if __name__ == "__main__":

@@ -677,13 +677,18 @@ def _choose_cross_staff_triplets(
       plain notes/rests of the same value ``val`` in ``{8, 16, 32}`` (none in ``existing``);
     - Strict mutual exclusion between participating voices (at most one active per chord),
       so simultaneous two-hand plain passages are never mistaken for a cross-staff run;
-    - Total participating chord count is ``3k`` (``k >= 2``), contains at least one note,
-      and compresses under 3:2 to exact ``expected`` while resolving at least one voice
-      that overshot ``expected``.
+    - Both upper-staff and lower-staff participating voices contain at least one actual
+      note (preventing a stray rest on one staff from pairing with an overfull other staff);
+    - Every contiguous same-voice run in the time-ordered sequence has length a multiple
+      of 3 (``% 3 == 0``), ensuring handoffs fall on the binary beat grid without leaving
+      open tuplets across ``<forward>`` gaps;
+    - Total participating chord count is ``3k`` (``k >= 2``) and compresses under 3:2 to
+      exact ``expected`` while resolving an overfull voice or combined sequential run.
     """
     if expected is None or not confirmed or not measure:
         return []
-    if _get_length(measure) > _MAX_MEASURE_LENGTH:
+    raw_len = _get_length(measure)
+    if raw_len > _MAX_MEASURE_LENGTH:
         return []
     durs = _voice_durations(measure, existing)
     if not durs or any(d == expected for d in durs.values()):
@@ -724,12 +729,12 @@ def _choose_cross_staff_triplets(
             and any(is_lower_position(v) for v in pure_voices)
         ):
             continue
-        if not any(durs.get(v, Fraction(0)) > expected for v in pure_voices):
+        if not any(durs.get(v, Fraction(0)) > expected for v in pure_voices) and raw_len < expected * Fraction(3, 2):
             continue
 
         # Check strict mutual exclusion across participating voices in every chord.
         seen_positions: set[int] = set()
-        ordered_events: list[tuple[int, bool, list[int]]] = []
+        ordered_events: list[tuple[int, str, bool, list[int]]] = []
         overlap = False
         for v in pure_voices:
             for pos, _, has_note, idxs in voice_chords[v]:
@@ -737,17 +742,40 @@ def _choose_cross_staff_triplets(
                     overlap = True
                     break
                 seen_positions.add(pos)
-                ordered_events.append((pos, has_note, idxs))
+                ordered_events.append((pos, v, has_note, idxs))
             if overlap:
                 break
         if overlap or len(ordered_events) != need_int:
             continue
-        if not any(has_note for _, has_note, _ in ordered_events):
+        has_upper_note = any(
+            has_note and is_upper_or_has_no_position(v) for _, v, has_note, _ in ordered_events
+        )
+        has_lower_note = any(
+            has_note and is_lower_position(v) for _, v, has_note, _ in ordered_events
+        )
+        if not (has_upper_note and has_lower_note):
             continue
 
         ordered_events.sort(key=lambda e: e[0])
+        # Require every contiguous same-voice run to be a complete triplet multiple (3k)
+        # so handoffs land strictly on the binary beat grid.
+        runs_aligned = True
+        run_len = 0
+        prev_v: str | None = None
+        for _, v, _, _ in ordered_events:
+            if v == prev_v:
+                run_len += 1
+            else:
+                if prev_v is not None and run_len % 3 != 0:
+                    runs_aligned = False
+                    break
+                prev_v = v
+                run_len = 1
+        if not runs_aligned or run_len % 3 != 0:
+            continue
+
         groups = [
-            frozenset(idx for _, _, idxs in ordered_events[k : k + 3] for idx in idxs)
+            frozenset(idx for _, _, _, idxs in ordered_events[k : k + 3] for idx in idxs)
             for k in range(0, len(ordered_events), 3)
         ]
         matches_by_val.append(groups)

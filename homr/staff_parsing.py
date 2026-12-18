@@ -145,22 +145,9 @@ def _calculate_region(staff: Staff, regions: StaffRegions) -> NDArray:
     pad_y = max(1.0, 4 * staff.average_unit_size)
     x_min = staff.min_x - pad_x
     x_max = max(staff.max_x + pad_x, x_min + 1.0)
-    y_min = min(
-        staff.min_y,
-        max(
-            staff.min_y - pad_y,
-            regions.get_start_of_closest_staff_above(staff),
-        ),
-    )
-    y_max = max(
-        staff.max_y,
-        min(
-            staff.max_y + pad_y,
-            regions.get_start_of_closest_staff_below(staff),
-        ),
-    )
-    x_min_i = int(x_min)
-    y_min_i = int(y_min)
+    y_min, y_max = regions.get_vertical_bounds(staff, pad_y)
+    x_min_i = math.floor(x_min)
+    y_min_i = math.floor(y_min)
     x_max_i = max(int(x_max), x_min_i + 1)
     y_max_i = max(int(y_max), y_min_i + 1)
     return np.array([x_min_i, y_min_i, x_max_i, y_max_i])
