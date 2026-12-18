@@ -10,7 +10,13 @@ from homr.music_xml.tokens import (
     group_into_chords,
     reconcile_time_signature_tokens,
 )
-from homr.staff_relations import GRAND_STAFF, SAME_SYSTEM, SEPARATE, group_staffs
+from homr.staff_relations import (
+    GRAND_STAFF,
+    SAME_SYSTEM,
+    SEPARATE,
+    extend_systems_by_ink,
+    group_staffs,
+)
 from homr.system_repair import find_false_grandstaff_splits
 from homr.transformer.vocabulary import EncodedSymbol
 
@@ -127,6 +133,50 @@ class TestFalseGrandstaffSplits(unittest.TestCase):
             [],
         )
 
+    def test_extend_systems_by_ink_preserves_grandstaff_prob_for_false_split(self) -> None:
+        # Low-confidence grand staff truncated on the right, alongside a full-width reference staff.
+        g_short = _mk_grand_staff(160, 800, 100, prob=0.58)
+        g_full = _mk_grand_staff(160, 1200, 400, prob=0.95)
+        ink = np.zeros((700, 1300), dtype=np.uint8)
+        # Continuous staff ink extending g_short from x=800 to x=1180 on its upper staff band.
+        ink[100:145, 790:1185] = 1
+        extended = extend_systems_by_ink([MultiStaff([g_short], []), MultiStaff([g_full], [])], ink)
+        ext_short = extended[0].staffs[0]
+        self.assertGreater(ext_short.max_x, 1100.0)
+        self.assertTrue(ext_short.is_grandstaff)
+        self.assertAlmostEqual(ext_short.grandstaff_prob, 0.58, places=4)
+        raw = {
+            (0, 0): [
+                _sym("clef_F4", pos="upper"),
+                _sym("chord", ".", "."),
+                _sym("clef_F4", pos="lower"),
+            ],
+            (1, 0): [
+                _sym("clef_F4", pos="upper"),
+                _sym("chord", ".", "."),
+                _sym("clef_F4", pos="lower"),
+            ],
+        }
+        self.assertEqual(find_false_grandstaff_splits(extended, raw), [0])
+
+    def test_staff_derived_methods_preserve_metadata(self) -> None:
+        g = _mk_grand_staff(160, 800, 100, prob=0.62)
+        ext = g.extend_to_x_range(120, 900)
+        self.assertTrue(ext.is_grandstaff)
+        self.assertAlmostEqual(ext.grandstaff_prob, 0.62, places=4)
+        copied = g.copy()
+        self.assertTrue(copied.is_grandstaff)
+        self.assertAlmostEqual(copied.grandstaff_prob, 0.62, places=4)
+        t_scalar = g.transform_coordinates(lambda pt: (pt[0] + 5.0, pt[1] + 2.0))
+        self.assertTrue(t_scalar.is_grandstaff)
+        self.assertAlmostEqual(t_scalar.grandstaff_prob, 0.62, places=4)
+        t_batch = g.transform_coordinates(
+            lambda pt: pt,
+            batch_transformation=lambda pts: pts + np.array([5.0, 2.0]),
+        )
+        self.assertTrue(t_batch.is_grandstaff)
+        self.assertAlmostEqual(t_batch.grandstaff_prob, 0.62, places=4)
+
 
 class TestDoubleAllaBreveAndLeadingBarRest(unittest.TestCase):
     def _make_bar_4_2(self, upper_whole_rest: bool = False) -> list[EncodedSymbol]:
@@ -230,6 +280,61 @@ class TestDoubleAllaBreveAndLeadingBarRest(unittest.TestCase):
                 (Fraction(5, 8), "note_8"),
             ],
         )
+
+    def test_splits_leading_bar_rest_simultaneously_on_both_staves_at_same_group(self) -> None:
+        # Both upper2 and lower2 start with a full-bar rest followed by 5 eighth notes starting together.
+        voice: list[EncodedSymbol] = [
+            _sym("clef_G2", "_", "upper"),
+            _sym("chord", ".", "."),
+            _sym("clef_F4", "_", "lower"),
+            _sym("timeSignature3/4", ".", "."),
+            _sym("rest_2.", "_", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("rest_2.", "_", "lower2"),
+            _sym("note_8", "C5", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("note_8", "E3", "lower2"),
+            _sym("note_8", "B4", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("note_8", "D3", "lower2"),
+            _sym("note_8", "A4", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("note_8", "C3", "lower2"),
+            _sym("note_8", "B4", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("note_8", "D3", "lower2"),
+            _sym("note_8", "F4", "upper2"),
+            _sym("chord", ".", "."),
+            _sym("note_8", "B2", "lower2"),
+            _sym("barline", ".", "."),
+        ]
+        groups = group_into_chords(voice)
+        by_pos = {
+            pos: [
+                (g.start, s.rhythm)
+                for g in groups
+                if g.is_notes()
+                for s in g.timed()
+                if s.position == pos
+            ]
+            for pos in ("upper", "upper2", "lower", "lower2")
+        }
+        self.assertEqual(by_pos["upper"], [(Fraction(0), "rest_2.")])
+        self.assertEqual(by_pos["lower"], [(Fraction(0), "rest_2.")])
+        expected_entering = [
+            (Fraction(0), "rest_8"),
+            (Fraction(1, 8), "note_8"),
+            (Fraction(2, 8), "note_8"),
+            (Fraction(3, 8), "note_8"),
+            (Fraction(4, 8), "note_8"),
+            (Fraction(5, 8), "note_8"),
+        ]
+        self.assertEqual(by_pos["upper2"], expected_entering)
+        self.assertEqual(by_pos["lower2"], expected_entering)
+
+        part = Part("P1", True)
+        PartBuilder(voice, part, None, None).build()
+        self.assertEqual(len(part.measures), 1)
 
     def test_does_not_split_when_sibling_voice_already_occupied(self) -> None:
         voice: list[EncodedSymbol] = [

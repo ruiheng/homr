@@ -414,9 +414,7 @@ def horizontal_inputs(
 def join_pieces(left: Staff, right: Staff) -> Staff:
     """One staff from two pieces in a row, where they overlap the left one is used."""
     grid = list(left.grid) + [p for p in right.grid if p.x > left.max_x]
-    joined = Staff(grid)
-    joined.symbols = left.symbols + right.symbols
-    return joined
+    return left.with_grid(grid, symbols=left.symbols + right.symbols)
 
 
 def join_staff_pieces(
@@ -605,10 +603,7 @@ def extend_systems_by_ink(systems: list[MultiStaff], ink: NDArray) -> list[Multi
 
         if not changed:
             return staff
-        extended = Staff(grid)
-        extended.symbols = list(staff.symbols)
-        extended.is_grandstaff = staff.is_grandstaff
-        return extended
+        return staff.with_grid(grid)
 
     return [
         MultiStaff(

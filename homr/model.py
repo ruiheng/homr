@@ -382,6 +382,19 @@ class Staff(DebugDrawable):
                 result.append(symbol)
         return result
 
+    def with_grid(
+        self,
+        grid: list[StaffPoint],
+        *,
+        symbols: list[SymbolOnStaff] | None = None,
+    ) -> "Staff":
+        """Create a derived Staff with a new grid while preserving all staff metadata."""
+        derived = Staff(grid)
+        derived.symbols = list(self.symbols) if symbols is None else symbols
+        derived.is_grandstaff = self.is_grandstaff
+        derived.grandstaff_prob = self.grandstaff_prob
+        return derived
+
     def extend_to_x_range(self, min_x: int, max_x: int) -> "Staff":
         grid = self.grid.copy()
 
@@ -390,7 +403,7 @@ class Staff(DebugDrawable):
         if max_x >= 0 and max_x > grid[-1].x:
             grid.append(StaffPoint(max_x, grid[-1].y, grid[-1].angle))
 
-        return Staff(grid)
+        return self.with_grid(grid)
 
     def __str__(self) -> str:
         return "Staff(" + str.join(", ", [str(s) for s in self.symbols]) + ")"
@@ -399,10 +412,7 @@ class Staff(DebugDrawable):
         return str(self)
 
     def copy(self) -> "Staff":
-        copied = Staff(self.grid)
-        copied.is_grandstaff = self.is_grandstaff
-        copied.grandstaff_prob = self.grandstaff_prob
-        return copied
+        return self.with_grid(list(self.grid), symbols=[])
 
     def transform_coordinates(
         self,
@@ -427,23 +437,18 @@ class Staff(DebugDrawable):
                 offset += length
                 avg_x = float(np.mean(seg[:, 0])) if length > 0 else float(point.x)
                 new_grid.append(StaffPoint(avg_x, seg[:, 1].tolist(), point.angle))
-            copy = Staff(new_grid)
             new_symbols: list[SymbolOnStaff] = []
             for idx, symbol in enumerate(self.symbols):
                 sym_copy = symbol.copy()
                 pt = transformed[grid_total + idx]
                 sym_copy.center = (float(pt[0]), float(pt[1]))
                 new_symbols.append(sym_copy)
-            copy.symbols = new_symbols
-            copy.is_grandstaff = self.is_grandstaff
-            copy.grandstaff_prob = self.grandstaff_prob
-            return copy
+            return self.with_grid(new_grid, symbols=new_symbols)
 
-        copy = Staff([point.transform_coordinates(transformation) for point in self.grid])
-        copy.symbols = [symbol.transform_coordinates(transformation) for symbol in self.symbols]
-        copy.is_grandstaff = self.is_grandstaff
-        copy.grandstaff_prob = self.grandstaff_prob
-        return copy
+        return self.with_grid(
+            [point.transform_coordinates(transformation) for point in self.grid],
+            symbols=[symbol.transform_coordinates(transformation) for symbol in self.symbols],
+        )
 
 
 def _sample_staff_with_sibling(

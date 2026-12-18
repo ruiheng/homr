@@ -344,7 +344,7 @@ def _split_leading_bar_rest_voice(
             pos_events[pos].append((gi, syms))
 
     moves: dict[int, tuple[EncodedSymbol, str]] = {}
-    prepends: dict[int, EncodedSymbol] = {}
+    prepends: dict[int, list[EncodedSymbol]] = defaultdict(list)
     other_staff_full = {
         "upper": any(
             sum(min(length(s) for s in syms) for _, syms in pos_events.get(p, [])) >= target
@@ -386,7 +386,7 @@ def _split_leading_bar_rest_voice(
             and other_staff_full[staff_key]
         ):
             first_tail_gi = tail_evs[0][0]
-            prepends[first_tail_gi] = EncodedSymbol(rest_tok, "_", "_", "_", "_", pos)
+            prepends[first_tail_gi].append(EncodedSymbol(rest_tok, "_", "_", "_", "_", pos))
 
     if not moves:
         return measure
@@ -394,7 +394,7 @@ def _split_leading_bar_rest_voice(
     out: list[SymbolChord] = []
     for gi, group in enumerate(measure):
         if gi in prepends:
-            out.append(SymbolChord([prepends[gi]]))
+            out.append(SymbolChord(prepends[gi]))
         if any(id(s) in moves for s in group.symbols):
             new_syms = [
                 EncodedSymbol(
